@@ -1,0 +1,114 @@
+---
+title: "Agnost AI"
+description: "Send Pipecat voice agent traces to Agnost AI to find where conversations fail in production"
+---
+
+## Overview
+
+[Agnost AI](https://agnost.ai) is a conversation analytics and evals platform for chat and voice agents. It groups traces into users and conversations, then shows where agents fail in production: failed tool calls, frustrated users, and slow responses.
+
+Pipecat's built-in tracing uses [OpenTelemetry](/api-reference/server/utilities/opentelemetry), so you point the OTLP exporter at Agnost AI. No extra package or wrapper is required.
+
+<CardGroup cols={2}>
+  <Card
+    title="Agnost AI Pipecat Guide"
+    icon="book"
+    href="https://docs.agnost.ai/pipecat"
+  >
+    Agnost AI's guide for tracing Pipecat agents
+  </Card>
+  <Card
+    title="Example Code"
+    icon="code"
+    href="https://github.com/pipecat-ai/pipecat-examples/tree/main/open-telemetry/agnost"
+  >
+    A voice bot that sends its traces to Agnost AI
+  </Card>
+  <Card title="Agnost AI Docs" icon="book-open" href="https://docs.agnost.ai">
+    Conversations, tool calls, alerts, and evals
+  </Card>
+  <Card title="Agnost AI Platform" icon="chart-line" href="https://agnost.ai">
+    Sign up and create a project
+  </Card>
+</CardGroup>
+
+## Installation
+
+Install Pipecat with tracing support and the OTLP HTTP exporter:
+
+```bash
+uv add "pipecat-ai[tracing]" opentelemetry-exporter-otlp-proto-http
+```
+
+## Prerequisites
+
+You need an [Agnost AI](https://app.agnost.ai) account and a project. Copy the project ID from the dashboard.
+
+### Required Environment Variables
+
+The OTLP HTTP exporter reads its endpoint and headers from the environment:
+
+```bash
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://otel.agnost.ai/v1/traces"
+export OTEL_EXPORTER_OTLP_HEADERS="X-Agnost-Project-ID=your-project-id"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+```
+
+## Configuration
+
+Call `setup_tracing()` once, before you create the `PipelineWorker`:
+
+```python
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from pipecat.utils.tracing.setup import setup_tracing
+
+setup_tracing(service_name="support-voice-bot", exporter=OTLPSpanExporter())
+```
+
+Then enable tracing on each `PipelineWorker`, and pass your own call ID and user attributes so Agnost AI can group conversations by user:
+
+```python
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+
+worker = PipelineWorker(
+    pipeline,
+    params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+    enable_tracing=True,
+    conversation_id=call_id,
+    additional_span_attributes={
+        "enduser.id": customer_id,
+        "user.plan": "enterprise",
+        "conversation.channel": "phone",
+    },
+)
+```
+
+| Setting                         | In Agnost AI                                                    |
+| ------------------------------- | --------------------------------------------------------------- |
+| `conversation_id`               | The conversation ID. Pipecat generates a UUID when you omit it. |
+| `enduser.id`                    | The user the conversation belongs to.                           |
+| `user.*` or `enduser.*`         | User metadata you can filter on.                                |
+| `conversation.*` or `session.*` | Conversation metadata you can filter on.                        |
+| `enable_usage_metrics=True`     | Token counts on each LLM call.                                  |
+
+## Usage
+
+### Flush Before Exit
+
+`setup_tracing()` exports spans in batches. Flush the tracer provider when a short-lived bot or test exits, so the last turn and the conversation span are sent:
+
+```python
+from opentelemetry import trace
+
+trace.get_tracer_provider().force_flush()
+```
+
+### Check a Conversation
+
+Run one conversation with the bot, then open **Users** in Agnost AI. The user appears under the `enduser.id` you sent, and the conversation shows alternating user and assistant turns, each LLM call's model, token counts, time to first byte, and latency, and every function call with its arguments and result.
+
+## Notes
+
+- **Function calls**: Pipecat doesn't create spans for function execution, so Agnost AI recovers each call and its result from the context of the LLM request that follows it. This works for LLM services that send context in OpenAI chat format.
+- **Exporter**: Use the HTTP/protobuf exporter with the URL ending in `/v1/traces`, not the gRPC exporter from the Jaeger example.
+- **Turn tracking**: Leave `enable_turn_tracking` at its default, `True`. Turn spans carry the conversation ID.
