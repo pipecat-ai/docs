@@ -41338,6 +41338,7 @@ Video services enable you to build an avatar where audio and video are synchroni
 | [Protoface](/api-reference/server/services/video/protoface)     | `uv add pipecat-protoface`    | Community  |
 | [Simli](/api-reference/server/services/video/simli)             | `uv add "pipecat-ai[simli]"`  | Pipecat    |
 | [SpatialReal](/api-reference/server/services/video/spatialreal) | `uv add pipecat-spatialreal`  | Community  |
+| [Stork Live](/api-reference/server/services/video/stork)        | `uv add pipecat-stork`        | Community  |
 | [Talksign](/api-reference/server/services/video/talksign)       | `uv add pipecat-talksign`     | Community  |
 | [Tavus](/api-reference/server/services/video/tavus)             | `uv add "pipecat-ai[tavus]"`  | Pipecat    |
 
@@ -44254,6 +44255,7 @@ The fastest way to hear the transport is that zero-configuration path: with `DAI
 
 ```python
 from pipecat.transports.sip.connection import SIPConnection
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption
 from pipecat.transports.sip.transport import SIPParams, SIPTransport
 ```
 
@@ -44288,9 +44290,9 @@ from pipecat.transports.sip.transport import SIPParams, SIPTransport
 
 ### SIPConnection
 
-A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on. Its constructor arguments are plain types; the underlying binding never appears in application code.
+A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.media_encrypted` reports whether the active call's audio is encrypted with SRTP, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on. `transport.connection` returns it, including when [`create_transport()`](#creating-the-transport-with-the-runner) built it. Its constructor arguments are plain types; the underlying binding never appears in application code.
 
-One connection serves one transport instance, since the transport binds its handlers to the connection it is given. Connections that share a `user` and `domain` share one registration: an inbound call goes to the first idle connection, and a call that finds every connection busy is refused with 486. Those connections must agree on `transport`, `registrar`, `password`, `auth_user`, `audio_codecs`, `dtmf_mode`, and `extra_params`.
+One connection serves one transport instance, since the transport binds its handlers to the connection it is given. Connections that share a `user` and `domain` share one registration: an inbound call goes to the first idle connection, and a call that finds every connection busy is refused with 486. Those connections must agree on `transport`, `registrar`, `password`, `auth_user`, `audio_codecs`, `dtmf_mode`, `media_encryption`, and `extra_params`.
 
 All parameters are keyword-only. Parameters marked runtime-wide configure the SIP stack the whole process shares; the first connection to connect fixes them, and a later connection that disagrees raises `ValueError`.
 
@@ -44312,7 +44314,11 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 </ParamField>
 
 <ParamField path="transport" type="str" default='"udp"'>
-  SIP transport: `"udp"`, `"tcp"`, or `"tls"`.
+  SIP transport: `"udp"`, `"tcp"`, or `"tls"`. Over TLS the server's certificate
+  must chain to a trusted CA and name the host connected to, or registration and
+  calls fail. For a server with a private or self-signed certificate, set the
+  `SIP_CA_FILE` environment variable to its CA certificate; a server reached by
+  IP address needs a certificate that carries that address.
 </ParamField>
 
 <ParamField path="registrar" type="str | None" default="None">
@@ -44337,6 +44343,18 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 
 <ParamField path="dtmf_mode" type="str" default='"rtpevent"'>
   How DTMF is sent: `"rtpevent"`, `"info"`, or `"auto"`.
+</ParamField>
+
+<ParamField
+  path="media_encryption"
+  type="SIPMediaEncryption"
+  default="SIPMediaEncryption.NONE"
+>
+  Call media encryption. `NONE` places unencrypted calls and accepts a received
+  call either way, encrypting it with SRTP when the caller offers it. `SRTP`
+  encrypts every call and refuses a received call that offers no SRTP with 488
+  before the bot sees it. The SRTP keys travel in the signaling, so pair `SRTP`
+  with `transport="tls"`.
 </ParamField>
 
 <ParamField path="extra_params" type="tuple | None" default="None">
@@ -44373,12 +44391,13 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 <ParamField path="sip_port" type="int | None" default="None">
   The local SIP port, from 1 to 65535, for example `5060`. The stack binds it on
   each interface it uses, so `net_interface` decides the addresses. UDP and TCP
-  listen on this port and TLS on the next one (`5060` gives TLS on `5061`).
-  `None` binds an ephemeral port, which suits a registering connection. Set it
-  for trunk mode (`reg_interval=0`) behind a carrier that routes calls to a
-  fixed `host:port`. Interface discovery skips loopback, so a test with both
-  ends on one machine also needs `net_interface="127.0.0.1"`. A fixed port does
-  not cross NAT, and bots that share a host need distinct ports. Runtime-wide.
+  listen on this port; a peer cannot open a TLS connection to the bot, so a
+  fixed port takes no inbound calls over TLS. `None` binds an ephemeral port,
+  which suits a registering connection. Set it for trunk mode (`reg_interval=0`)
+  behind a carrier that routes calls to a fixed `host:port`. Interface discovery
+  skips loopback, so a test with both ends on one machine also needs
+  `net_interface="127.0.0.1"`. A fixed port does not cross NAT, and bots that
+  share a host need distinct ports. Runtime-wide.
 </ParamField>
 
 <ParamField path="expose_headers" type="tuple" default="()">
@@ -44391,8 +44410,10 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 </ParamField>
 
 <ParamField path="rtp_timeout" type="int" default="0">
-  Seconds without received RTP after which a call is closed with reason `"rtp
-  stream error"`. Held and send-only streams are not checked. `0` disables
+  Seconds without received RTP or RTCP on a stream, video included, after which
+  a call is closed with reason `"rtp timeout"`. A stream that is not receiving
+  (held, send-only) is not checked, but its clock keeps running, so a hold
+  longer than the timeout can close the call as it resumes. `0` disables
   detection. Runtime-wide.
 </ParamField>
 
@@ -44424,6 +44445,15 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
   Log every SIP message sent and received, verbatim. The trace contains call
   metadata and digest authentication material, so leave it off in production.
   Runtime-wide.
+</ParamField>
+
+<ParamField path="extra_config" type="tuple | None" default="None">
+  Raw lines for the SIP stack's configuration, each a `"key value"` string in
+  baresip's config syntax, for stack settings Pipecat does not model. They come
+  after the lines the other parameters produce, and the stack reads the first
+  line for a setting, so a line for a setting a parameter already makes is
+  ignored. `("sip_verify_server no",)` turns TLS certificate verification off,
+  for a development server only. Runtime-wide.
 </ParamField>
 
 <ParamField path="route_inbound" type="bool" default="True">
@@ -44476,6 +44506,21 @@ async def bot(runner_args):
     transport = await create_transport(runner_args, transport_params)
 ```
 
+### Screening Inbound Calls
+
+With `auto_answer=False`, a call rings until the bot answers or refuses it on the connection's `incoming` event:
+
+```python
+transport = SIPTransport(connection, SIPParams(auto_answer=False))
+
+@transport.connection.event_handler("incoming")
+async def on_incoming(connection, data):
+    if data["sipFrom"] in blocked:
+        await connection.reject(603)
+    else:
+        await connection.answer()
+```
+
 ### Video
 
 Calls made or answered with a video direction enabled carry VP8 video. Video crosses the pipeline as RGB `InputImageRawFrame` and `OutputImageRawFrame`. With `video_out_enabled`, the transport sets the call's video size and frame rate from `video_out_width`, `video_out_height`, and `video_out_framerate`. A peer that declines video leaves a working audio call.
@@ -44509,6 +44554,14 @@ await transport.stop_dialout(participant_id) -> str | None
 
 Hangs up the dial-out call whose session id is `participant_id`.
 
+### set_hangup_headers
+
+```python
+await transport.set_hangup_headers(headers) -> str | None
+```
+
+Sets custom headers, a dict of names to values, for the BYE the bot sends when it ends the call: on an `EndFrame`, on `stop_dialout()`, or when the pipeline is cancelled. Each call replaces the headers set before, and `None` clears them. Returns an error before the call is answered, or for a header that cannot be sent: a name that is empty or holds a colon or space, a header the stack writes itself (`Via`, `From`, `To`, `Call-ID`, `CSeq`, `Max-Forwards`, `Content-Length`), a value that is `None` or spans lines, or headers totalling 2048 bytes or more. The headers belong to the active call and are not sent when the far end hangs up first.
+
 ### send_dtmf
 
 ```python
@@ -44523,7 +44576,7 @@ Sends DTMF tones on the active call. `settings` takes `tones` (the digits), and 
 await transport.sip_refer(settings) -> str | None
 ```
 
-Sends a SIP REFER that asks the caller to call `settings["toEndPoint"]` (blind transfer). On success the call closes. Takes an optional `sessionId`.
+Sends a SIP REFER that asks the caller to call `settings["toEndPoint"]` (blind transfer). On success the call closes. Takes an optional `sessionId`, and an optional `sipHeaders` dict of headers, such as `User-to-User`, that the caller is asked to put on the call it places. Put all headers in `sipHeaders`: given with a `toEndPoint` that already carries headers after a `?`, it returns an error.
 
 ### sip_attended_transfer
 
@@ -44531,7 +44584,7 @@ Sends a SIP REFER that asks the caller to call `settings["toEndPoint"]` (blind t
 await transport.sip_attended_transfer(settings) -> str | None
 ```
 
-Dials `settings["toEndPoint"]` on a consult leg, waits for it to answer, then sends a REFER with a Replaces header so the two peers connect directly. Both of the bot's legs close, and the active call's close is reported with reason `"transferred"`. If the transfer fails, the original call resumes. Takes an optional `sessionId`.
+Dials `settings["toEndPoint"]` on a consult leg, waits for it to answer, then sends a REFER with a Replaces header so the two peers connect directly. Both of the bot's legs close, and the active call's close is reported with reason `"transferred"`. If the transfer fails, the original call resumes. Takes an optional `sessionId`, and an optional `sipHeaders` dict of headers sent on the consult call to the target.
 
 `sip_refer()` and `sip_attended_transfer()` need a peer that processes REFER, such as a SIP PBX or registrar (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk.
 
@@ -44542,6 +44595,14 @@ await transport.sip_call_transfer(settings) -> str | None
 ```
 
 Always returns an error; Daily's cloud-mediated transfer has no SIP equivalent. Use `sip_refer()` or `sip_attended_transfer()`.
+
+### SIPConnection.reject
+
+```python
+await connection.reject(status=486, reason=None, headers=None)
+```
+
+Refuses the ringing inbound call with a SIP status from 300 to 699: `486` (busy, the default), `480` (unavailable for now), `503` (try elsewhere), or `603` (declined), for example. `reason` overrides the standard reason phrase, and `headers` adds headers to the response, such as `{"Retry-After": "30"}`. Unlike the transport's methods, it raises: `ValueError` for a status outside that range or a header that cannot be sent.
 
 ### Video control
 
@@ -44569,6 +44630,7 @@ Three conditions apply. The call must already carry a video stream, dialed with 
 
 - **Transfers**: A transfer that succeeds closes the bot's side of the call. `sip_call_transfer` is not supported.
 - **Trunk mode**: `reg_interval=0` is independent of `SIPParams.trunk`, which only builds `sip:+E164@trunk` URIs from `phoneNumber`. PSTN trunking typically uses both. Treat `on_connected` as the ready signal, since `on_dialin_ready` does not fire.
+- **Channels**: `audio_in_channels` and `audio_out_channels` accept `1` or `2`; any other value raises `ValueError`. The transport converts between them and the channel count of the call's codec, through mono when the sample rate also changes, so two channels stay distinct only when the pipeline and the call share a sample rate.
 - **DTMF**: Received digits that are not keypad entries (`A`-`D`) fire `on_dtmf_event` but produce no `InputDTMFFrame`.
 - **Debugging**: `sip_trace` and `native_log_level` on the connection (`SIP_TRACE` and `SIP_NATIVE_LOG_LEVEL` under the runner) show the signaling and the stack's view of it; the symptom table in the [runner guide](/api-reference/server/utilities/runner/guide#debugging-a-sip-bot) covers registration failures, one-way audio, and trunk calls that never arrive.
 - **Differences from DailyTransport**: `on_connected` carries no payload, so cross-transport handlers should accept `data=None`. Dial-out has no per-call `callerId`, `codecs`, or `videoSettings`; use the connection's `user`, `audio_codecs`, and `video_size`. Rooms, `on_app_message`, transcription, and recording events do not exist on this transport.
@@ -44577,35 +44639,36 @@ Three conditions apply. The call must already carry a video stream, dialed with 
 
 The names follow `DailyTransport`, so one bot can serve both transports. The differences:
 
-- **Only on `SIPTransport`**: `on_call_quality_stats`, the close-time media statistics of a call (duration, packets, loss, jitter, round-trip time). Daily has no equivalent.
+- **Only on `SIPTransport`**: `on_call_quality_stats`, the close-time media statistics of a call (duration, packets, loss, jitter, round-trip time), and `on_sip_info`, a SIP INFO request the far end sent. Daily has no equivalent.
 - **Only on `DailyTransport`**, never fired here: `on_joined`, `on_app_message`, `on_active_speaker_changed`, `on_network_connection_status_updated`, and the recording and transcription events (`on_recording_started`, `on_recording_stopped`, `on_recording_error`, `on_transcription_message`, `on_transcription_stopped`, `on_transcription_error`). A handler registered for one of them on a `SIPTransport` is never called, so a bot written for both transports keeps working.
 - **Same name, different payload or timing**: `on_connected` carries no data here (accept `data=None`); `on_participant_updated` reports hold, resume, and video renegotiation rather than Daily's participant property changes; `on_first_participant_joined` fires once per call, since each call is its own session.
 
-| Event                         | Arguments                        | Description                                                                    |
-| ----------------------------- | -------------------------------- | ------------------------------------------------------------------------------ |
-| `on_connected`                | `transport`                      | The connection is up.                                                          |
-| `on_left`                     | `transport`                      | The connection closed.                                                         |
-| `on_before_leave`             | `transport`                      | About to leave. Synchronous.                                                   |
-| `on_error`                    | `transport, error`               | A transport error occurred.                                                    |
-| `on_call_state_updated`       | `transport, state`               | The call state changed: `"ringing"`, `"established"`, or `"closed"`.           |
-| `on_dialin_ready`             | `transport, aor`                 | The account registered; `aor` is the registered address-of-record.             |
-| `on_dialin_connected`         | `transport, data`                | An inbound call was established.                                               |
-| `on_dialin_stopped`           | `transport, data`                | An inbound call ended. `data["reason"]` is `"transferred"` after a transfer.   |
-| `on_dialin_error`             | `transport, data`                | An inbound call could not be answered.                                         |
-| `on_dialin_warning`           | `transport, data`                | An audio warning on an inbound call.                                           |
-| `on_dialout_connected`        | `transport, data`                | An outbound call is ringing at the far end.                                    |
-| `on_dialout_answered`         | `transport, data`                | An outbound call was answered.                                                 |
-| `on_dialout_stopped`          | `transport, data`                | An outbound call ended, including one that closed before it connected.         |
-| `on_dialout_error`            | `transport, data`                | An outbound call failed.                                                       |
-| `on_dialout_warning`          | `transport, data`                | An audio warning on an outbound call.                                          |
-| `on_dtmf_event`               | `transport, data`                | A DTMF digit was received. `data["tone"]` is the digit.                        |
-| `on_first_participant_joined` | `transport, participant`         | The call was established; fires once per call, before `on_participant_joined`. |
-| `on_participant_joined`       | `transport, participant`         | A call was established.                                                        |
-| `on_client_connected`         | `transport, participant`         | A call was established; a `ClientConnectedFrame` is pushed downstream.         |
-| `on_participant_left`         | `transport, participant, reason` | A call ended; `reason` is `"leftCall"`.                                        |
-| `on_client_disconnected`      | `transport, participant`         | An established call ended.                                                     |
-| `on_participant_updated`      | `transport, participant`         | The peer put the call on hold or resumed it, or video was renegotiated.        |
-| `on_call_quality_stats`       | `transport, stats`               | Final call quality statistics, fired when a call closes.                       |
+| Event                         | Arguments                        | Description                                                                                |
+| ----------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------ |
+| `on_connected`                | `transport`                      | The connection is up.                                                                      |
+| `on_left`                     | `transport`                      | The connection closed.                                                                     |
+| `on_before_leave`             | `transport`                      | About to leave. Synchronous.                                                               |
+| `on_error`                    | `transport, error`               | A transport error occurred.                                                                |
+| `on_call_state_updated`       | `transport, state`               | The call state changed: `"ringing"`, `"established"`, or `"closed"`.                       |
+| `on_dialin_ready`             | `transport, aor`                 | The account registered; `aor` is the registered address-of-record.                         |
+| `on_dialin_connected`         | `transport, data`                | An inbound call was established.                                                           |
+| `on_dialin_stopped`           | `transport, data`                | An inbound call ended. `data["reason"]` is `"transferred"` after a transfer.               |
+| `on_dialin_error`             | `transport, data`                | An inbound call could not be answered.                                                     |
+| `on_dialin_warning`           | `transport, data`                | An audio warning on an inbound call.                                                       |
+| `on_dialout_connected`        | `transport, data`                | An outbound call is ringing at the far end.                                                |
+| `on_dialout_answered`         | `transport, data`                | An outbound call was answered.                                                             |
+| `on_dialout_stopped`          | `transport, data`                | An outbound call ended, including one that closed before it connected.                     |
+| `on_dialout_error`            | `transport, data`                | An outbound call failed.                                                                   |
+| `on_dialout_warning`          | `transport, data`                | An audio warning on an outbound call.                                                      |
+| `on_dtmf_event`               | `transport, data`                | A DTMF digit was received. `data["tone"]` is the digit.                                    |
+| `on_sip_info`                 | `transport, data`                | A SIP INFO request arrived. `data` has `sessionId`, `contentType`, and `body` (raw bytes). |
+| `on_first_participant_joined` | `transport, participant`         | The call was established; fires once per call, before `on_participant_joined`.             |
+| `on_participant_joined`       | `transport, participant`         | A call was established.                                                                    |
+| `on_client_connected`         | `transport, participant`         | A call was established; a `ClientConnectedFrame` is pushed downstream.                     |
+| `on_participant_left`         | `transport, participant, reason` | A call ended; `reason` is `"leftCall"`.                                                    |
+| `on_client_disconnected`      | `transport, participant`         | An established call ended.                                                                 |
+| `on_participant_updated`      | `transport, participant`         | The peer put the call on hold or resumed it, or video was renegotiated.                    |
+| `on_call_quality_stats`       | `transport, stats`               | Final call quality statistics, fired when a call closes.                                   |
 
 Dial event `data` dicts carry `sessionId` and `sipCallId`. Dial-in data adds `sipFrom`, `sipTo`, and `sipHeaders`; dial-out data adds `origin` and `destination`; error and warning data carries `errorMsg`.
 
@@ -44630,6 +44693,7 @@ async def on_dialout_stopped(transport, data):
 | `call_closed`      | `connection, data`                           | A call closed.                                                   |
 | `call_failed`      | `connection, data`                           | An outbound call failed.                                         |
 | `dtmf`             | `connection, digit_event, session_id`        | A DTMF digit was received.                                       |
+| `info`             | `connection, data`                           | A SIP INFO request was received; the payload of `on_sip_info`.   |
 | `remote_hold`      | `connection, data`                           | The peer put the call on hold or resumed it.                     |
 | `renegotiated`     | `connection, data`                           | Media was renegotiated mid-call (video added, removed, changed). |
 | `audio_warning`    | `connection, warning, direction, session_id` | An audio warning on a call.                                      |
@@ -52673,7 +52737,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 | `language`         | `Language \| str`   | `Language.EN` | Target language for transcription. _(Inherited from base STT settings.)_                                                                                                                                                                                               |
 | `tag_audio_events` | `bool \| None`      | `None`        | Include audio events like (laughter), (coughing) in transcription. `None` is not sent, so ElevenLabs' default applies.                                                                                                                                                 |
 | `keyterms`         | `list[str] \| None` | `None`        | List of key terms or phrases to bias transcription towards.                                                                                                                                                                                                            |
-| `no_verbatim`      | `bool \| None`      | `None`        | Whether to drop filler words, false starts and non-speech sounds from the transcript. Supported by `scribe_v2` only.                                                                                                                                                   |
+| `no_verbatim`      | `bool \| None`      | `None`        | Whether to drop filler words, false starts and non-speech sounds from the transcript. Supported by `scribe_v2`, `scribe_v2_medical`, and `scribe_v3`.                                                                                                                  |
 | `diarize`          | `bool \| None`      | `None`        | Whether to annotate which speaker is talking. Each contiguous speaker run of a segment is pushed as its own frame, with ElevenLabs' speaker id (e.g. `"speaker_0"`) in `speaker.label`. `None` is not sent.                                                            |
 | `speaker_format`   | `str \| None`       | `None`        | Format string for diarized speaker runs. Use `{speaker}` for the speaker label, `{speaker_number}` for the speaker's order of first appearance (`1`, `2`, ...), and `{text}` for the transcript text, e.g. `"{speaker}: {text}"`. If `None`, the text is not modified. |
 
@@ -52798,7 +52862,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 | `language`                   | `Language \| str`   | `None`                 | Language for speech recognition. _(Inherited from base STT settings.)_                  |
 | `keyterms`                   | `list[str] \| None` | `None`                 | List of key terms or phrases to bias transcription towards.                             |
 | `no_verbatim`                | `bool \| None`      | `None`                 | Whether to drop filler words, false starts and non-speech sounds from the transcript.   |
-| `vad_silence_threshold_secs` | `float \| None`     | `None`                 | Seconds of silence before VAD commits (0.3-3.0). Only used with VAD commit strategy.    |
+| `vad_silence_threshold_secs` | `float \| None`     | `None`                 | Seconds of silence before VAD commits (0.192-3.0). Only used with VAD commit strategy.  |
 | `vad_threshold`              | `float \| None`     | `None`                 | VAD sensitivity (0.1-0.9, lower is more sensitive). Only used with VAD commit strategy. |
 | `min_speech_duration_ms`     | `int \| None`       | `None`                 | Minimum speech duration for VAD (50-2000ms). Only used with VAD commit strategy.        |
 | `min_silence_duration_ms`    | `int \| None`       | `None`                 | Minimum silence duration for VAD (50-2000ms). Only used with VAD commit strategy.       |
@@ -55498,7 +55562,7 @@ Real-time STT with NvidiaSTTService, NvidiaSegmentedSTTService, and a SageMaker 
 NVIDIA Nemotron Speech provides three STT service implementations:
 
 - **`NvidiaSTTService`** -- Real-time streaming transcription using Nemotron ASR Streaming models with interim results and continuous audio processing.
-- **`NvidiaSegmentedSTTService`** -- Segmented transcription using Canary models with advanced language support, word boosting, and enterprise-grade accuracy.
+- **`NvidiaSegmentedSTTService`** -- Segmented transcription using offline models, multilingual Parakeet by default, with advanced language support, word boosting, and enterprise-grade accuracy.
 - **`NvidiaSageMakerSTTService`** -- Streaming transcription using NVIDIA Nemotron ASR via an AWS SageMaker bidirectional-stream endpoint with automatic reconnection on error.
 
 <CardGroup cols={2}>
@@ -55548,7 +55612,7 @@ Before using NVIDIA Nemotron Speech STT services, you need:
 
 1. **NVIDIA Developer Account** (for cloud deployments): Sign up at [NVIDIA Developer Portal](https://developer.nvidia.com)
 2. **API Key** (for cloud deployments): Generate an NVIDIA API key for Nemotron Speech services
-3. **Model Selection**: Choose between Nemotron ASR Streaming (streaming) and Canary (segmented) models
+3. **Model Selection**: Choose between Nemotron ASR Streaming (streaming) and multilingual Parakeet (segmented) models
 
 For local deployments, you can run NVIDIA ASR NIM locally without an API key. See the [NVIDIA ASR NIM documentation](https://docs.nvidia.com/nim/speech/latest/asr/) for deployment instructions.
 
@@ -55687,7 +55751,7 @@ stt = NvidiaSTTService(
 
 ## NvidiaSegmentedSTTService
 
-Batch/segmented transcription using NVIDIA Nemotron Speech's Canary models. Processes complete audio segments after VAD detects speech boundaries.
+Batch/segmented transcription using NVIDIA Nemotron Speech's offline models, multilingual Parakeet by default. Processes complete audio segments after VAD detects speech boundaries.
 
 <ParamField path="api_key" type="str | None" default="None">
   NVIDIA API key for authentication. Required when using the cloud endpoint. Not
@@ -55702,7 +55766,7 @@ Batch/segmented transcription using NVIDIA Nemotron Speech's Canary models. Proc
 <ParamField
   path="model_function_map"
   type="Mapping[str, str]"
-  default='{"function_id": "b0e8b4a5-217c-40b7-9b96-17d84e666317", "model_name": "canary-1b-asr"}'
+  default='{"function_id": "71203149-d3b7-4460-8231-1be2543a1fca", "model_name": "parakeet-1.1b-rnnt-multilingual"}'
 >
   Mapping containing `function_id` and `model_name` for the ASR model.
 </ParamField>
@@ -55753,21 +55817,21 @@ Batch/segmented transcription using NVIDIA Nemotron Speech's Canary models. Proc
 
 Runtime-configurable settings passed via the `settings` constructor argument using `NvidiaSegmentedSTTService.Settings(...)`. These can be updated mid-conversation with `STTUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter                  | Type              | Default           | Description                                                                                                                                                                                                                                                                                                                                                                                     |
-| -------------------------- | ----------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`                    | `str`             | `"canary-1b-asr"` | STT model identifier, taken from `model_function_map`. _(Inherited from base STT settings.)_                                                                                                                                                                                                                                                                                                    |
-| `language`                 | `Language \| str` | `Language.EN_US`  | Target language for transcription. _(Inherited from base STT settings.)_                                                                                                                                                                                                                                                                                                                        |
-| `profanity_filter`         | `bool`            | `False`           | Whether to filter profanity from results.                                                                                                                                                                                                                                                                                                                                                       |
-| `automatic_punctuation`    | `bool`            | `True`            | Whether to add automatic punctuation.                                                                                                                                                                                                                                                                                                                                                           |
-| `verbatim_transcripts`     | `bool`            | `False`           | Whether to return verbatim transcripts.                                                                                                                                                                                                                                                                                                                                                         |
-| `boosted_lm_words`         | `list[str]`       | `None`            | List of words to boost in the language model.                                                                                                                                                                                                                                                                                                                                                   |
-| `boosted_lm_score`         | `float`           | `4.0`             | Score boost for specified words.                                                                                                                                                                                                                                                                                                                                                                |
-| `max_alternatives`         | `int`             | `1`               | Maximum number of recognition alternatives.                                                                                                                                                                                                                                                                                                                                                     |
-| `word_time_offsets`        | `bool`            | `False`           | Whether to include word-level time offsets.                                                                                                                                                                                                                                                                                                                                                     |
-| `speaker_diarization`      | `bool`            | `False`           | Whether to enable speaker diarization. Each contiguous speaker run of a final result is pushed as its own frame, with NVIDIA's speaker tag (numbered from `1`) in `speaker.label`. A result with an untagged word, no word information, or words that can't be located in its transcript is pushed whole, with no `speaker`. Needs a model that returns words, such as `parakeet-ctc-1.1b-asr`. |
-| `max_speakers`             | `int`             | `0`               | Maximum number of speakers for diarization.                                                                                                                                                                                                                                                                                                                                                     |
-| `diarization_max_speakers` | `int`             | `None`            | _Deprecated since 1.16.0, removed in 2.0.0._ Use `max_speakers` instead.                                                                                                                                                                                                                                                                                                                        |
-| `speaker_format`           | `str \| None`     | `None`            | Format string for diarized speaker runs. Use `{speaker}` for the speaker label, `{speaker_number}` for the speaker's order of first appearance (`1`, `2`, ...), and `{text}` for the transcript text, e.g. `"{speaker}: {text}"`. If `None`, the text is not modified.                                                                                                                          |
+| Parameter                  | Type              | Default                             | Description                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------------------- | ----------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                    | `str`             | `"parakeet-1.1b-rnnt-multilingual"` | STT model identifier, taken from `model_function_map`. _(Inherited from base STT settings.)_                                                                                                                                                                                                                                                                                                    |
+| `language`                 | `Language \| str` | `Language.EN_US`                    | Target language for transcription. _(Inherited from base STT settings.)_                                                                                                                                                                                                                                                                                                                        |
+| `profanity_filter`         | `bool`            | `False`                             | Whether to filter profanity from results.                                                                                                                                                                                                                                                                                                                                                       |
+| `automatic_punctuation`    | `bool`            | `True`                              | Whether to add automatic punctuation.                                                                                                                                                                                                                                                                                                                                                           |
+| `verbatim_transcripts`     | `bool`            | `False`                             | Whether to return verbatim transcripts.                                                                                                                                                                                                                                                                                                                                                         |
+| `boosted_lm_words`         | `list[str]`       | `None`                              | List of words to boost in the language model.                                                                                                                                                                                                                                                                                                                                                   |
+| `boosted_lm_score`         | `float`           | `4.0`                               | Score boost for specified words.                                                                                                                                                                                                                                                                                                                                                                |
+| `max_alternatives`         | `int`             | `1`                                 | Maximum number of recognition alternatives.                                                                                                                                                                                                                                                                                                                                                     |
+| `word_time_offsets`        | `bool`            | `False`                             | Whether to include word-level time offsets.                                                                                                                                                                                                                                                                                                                                                     |
+| `speaker_diarization`      | `bool`            | `False`                             | Whether to enable speaker diarization. Each contiguous speaker run of a final result is pushed as its own frame, with NVIDIA's speaker tag (numbered from `1`) in `speaker.label`. A result with an untagged word, no word information, or words that can't be located in its transcript is pushed whole, with no `speaker`. Needs a model that returns words, such as `parakeet-ctc-1.1b-asr`. |
+| `max_speakers`             | `int`             | `0`                                 | Maximum number of speakers for diarization.                                                                                                                                                                                                                                                                                                                                                     |
+| `diarization_max_speakers` | `int`             | `None`                              | _Deprecated since 1.16.0, removed in 2.0.0._ Use `max_speakers` instead.                                                                                                                                                                                                                                                                                                                        |
+| `speaker_format`           | `str \| None`     | `None`                              | Format string for diarized speaker runs. Use `{speaker}` for the speaker label, `{speaker_number}` for the speaker's order of first appearance (`1`, `2`, ...), and `{text}` for the transcript text, e.g. `"{speaker}: {text}"`. If `None`, the text is not modified.                                                                                                                          |
 
 ### Usage
 
@@ -59140,9 +59204,8 @@ Before using Together AI STT services, you need:
 
 <ParamField path="sample_rate" type="int | None" default="None">
   Audio sample rate in Hz. When `None`, uses the pipeline's configured sample
-  rate. The service sends audio as-is and always declares it to Together AI as
-  16 kHz, so keep the pipeline's input rate at 16000 (the `PipelineParams`
-  default); other rates transcribe incorrectly.
+  rate. Audio is resampled to 16 kHz, the only rate Together AI accepts, before
+  it is sent.
 </ParamField>
 
 <ParamField path="base_url" type="str" default="wss://api.together.ai/v1">
@@ -64553,7 +64616,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 The `reasoning` parameter accepts an `OpenAIResponsesReasoningConfig` object that controls reasoning behavior for reasoning-capable models (GPT-5.x series and o-series models like o3). The default model `gpt-4.1` does not support reasoning.
 
-When `reasoning` is not set, Pipecat sends each listed model the lowest effort OpenAI documents for it (`"none"` on most GPT-5.1 and later models, `"minimal"` on the original GPT-5 models, `"low"` on the o-series, `"medium"` on the GPT-5.2 and later `-pro` models, `"high"` on `gpt-5-pro`) and logs what it sent. A reasoning model it doesn't list runs at OpenAI's default and logs a warning.
+When `reasoning` is not set, Pipecat sends each listed model the lowest effort OpenAI documents for it (`"none"` on most GPT-5.1 and later models, `"minimal"` on the original GPT-5 models, `"low"` on the o-series, `gpt-6-astra`, `gpt-6.1-sol`, and the GPT-6.2 models, `"medium"` on the GPT-5.2 and later `-pro` models, `"high"` on `gpt-5-pro`) and logs what it sent. A reasoning model it doesn't list runs at OpenAI's default and logs a warning.
 
 Reasoning models use internal reasoning tokens before producing a response. This configuration controls how much reasoning they do and whether a human-readable summary is returned.
 
@@ -65397,7 +65460,7 @@ Before using Sarvam LLM services, you need:
 
 1. **Sarvam Account**: Sign up at [Sarvam](https://sarvam.ai/)
 2. **API Key**: Generate an API key from your account dashboard
-3. **Model**: The service supports `deepseekv4.1-flash`, `gemma4`, `glm5.3`, `sarvam-105b`, and `sarvam-105b-conversations` models
+3. **Model**: The service supports `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `gemma4`, `glm5.3`, `glm5.3-flash`, `sarvam-105b`, and `sarvam-105b-conversations` models
 
 ### Required Environment Variables
 
@@ -65431,7 +65494,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 | Parameter                       | Type                                              | Default         | Description                                                                                                                                                                                                                                                                 |
 | ------------------------------- | ------------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`                         | `str`                                             | `"sarvam-105b"` | Sarvam model identifier. Supported models: `deepseekv4.1-flash`, `gemma4`, `glm5.3`, `sarvam-105b`, `sarvam-105b-conversations`. Raises `ValueError` at construction for any other model.                                                                                   |
+| `model`                         | `str`                                             | `"sarvam-105b"` | Sarvam model identifier. Supported models: `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `gemma4`, `glm5.3`, `glm5.3-flash`, `sarvam-105b`, `sarvam-105b-conversations`. Raises `ValueError` at construction for any other model. |
 | `system_instruction`            | `str`                                             | `None`          | System instruction/prompt for the model.                                                                                                                                                                                                                                    |
 | `wiki_grounding`                | `bool`                                            | `None`          | Enable or disable wiki grounding feature. Sarvam-specific parameter. `None` omits it from the request.                                                                                                                                                                      |
 | `reasoning_effort`              | `Literal["none", "low", "medium", "high", "max"]` | `None`          | Set reasoning effort level. Sarvam-specific parameter. `None` omits it from the request. `"none"` turns reasoning off on `sarvam-105b`, `gemma4`, and `deepseekv4.1-flash`; `glm5.3` accepts `"low"`, `"high"`, and `"max"`. See [Reasoning Defaults](#reasoning-defaults). |
@@ -65447,7 +65510,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 ### Reasoning Defaults
 
-When `reasoning_effort` is not set, `gemma4` and `deepseekv4.1-flash` are sent `"none"` and `glm5.3` is sent `"low"`, the lowest setting Sarvam's `/v2` API accepts for each. `sarvam-105b`, the default model, keeps Sarvam's default and reasons; set `reasoning_effort="none"` for faster replies, at some cost to tool calling in Hindi and Hinglish. No default is sent when `base_url` ends in `/v1`, which accepts only `"low"`, `"medium"`, and `"high"`, or when `use_provider_thinking_default` is `True`.
+When `reasoning_effort` is not set, `gemma4` and `deepseekv4.1-flash` are sent `"none"` and `glm5.3` is sent `"low"`, the lowest setting Sarvam's `/v2` API accepts for each. `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, and `glm5.3-flash` keep Sarvam's default. `sarvam-105b`, the default model, keeps Sarvam's default and reasons; set `reasoning_effort="none"` for faster replies, at some cost to tool calling in Hindi and Hinglish. No default is sent when `base_url` ends in `/v1`, which accepts only `"low"`, `"medium"`, and `"high"`, or when `use_provider_thinking_default` is `True`.
 
 <Note>
   `NOT_GIVEN` values are omitted from the API request entirely, letting the
@@ -65509,7 +65572,7 @@ await worker.queue_frame(
 - **OpenAI Compatibility**: Sarvam's API is OpenAI-compatible, allowing use of familiar patterns and parameters.
 - **Model-Specific Capabilities**: A request that uses a capability the model lacks is not sent; the service pushes an `ErrorFrame` instead.
   - **Vision**: Only `gemma4` supports image input via inline data-URI images.
-  - **Reasoning**: `deepseekv4.1-flash`, `gemma4`, `glm5.3`, and `sarvam-105b` support the `reasoning_effort` parameter. `sarvam-105b-conversations` does not.
+  - **Reasoning**: Every model except `sarvam-105b-conversations` supports the `reasoning_effort` parameter.
   - **Wiki Grounding**: `gemma4` and `sarvam-105b` support the `wiki_grounding` parameter.
 - **Function Calling**: Supports OpenAI-style tool/function calling format. A request with `tool_choice` and no non-empty `tools` list is not sent; the service pushes an `ErrorFrame` instead.
 - **Unsupported Parameters**: Some OpenAI parameters are not supported by Sarvam's API and are automatically removed from requests: `stream_options` and `service_tier`.
@@ -70417,7 +70480,7 @@ tts = GeminiTTSService(
 - **Gemini TTS backends**: `GeminiTTSService` supports two backends:
   - **GenAI backend** (google-genai): Simpler authentication with API key. Automatically selected when `api_key` is provided. Does not support `multi_speaker`. The `prompt` setting is supported by Gemini 3.8 TTS models (sent as `speech_metadata.style`); older models ignore it with a warning.
   - **Google Cloud backend**: Uses service account credentials. Supports `prompt` for style instructions and `multi_speaker` for multi-voice conversations.
-- **Gemini TTS model names**: Model names differ by backend. Cloud Text-to-Speech accepts `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-tts`, `gemini-2.5-flash-lite-preview-tts`, and `gemini-2.5-pro-tts`. The Gemini API accepts `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, and `gemini-3.1-flash-tts-preview`. The default (`gemini-3.1-flash-tts-preview`) works on both; the Gemini API shuts that preview model down on November 17, 2026 and names `gemini-3.8-flash-lite-tts` as its replacement.
+- **Gemini TTS model names**: Model names differ by backend. Cloud Text-to-Speech accepts `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-tts`, `gemini-2.5-flash-lite-preview-tts`, and `gemini-2.5-pro-tts`. The Gemini API accepts `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, and `gemini-3.1-flash-tts-preview`. `gemini-3.1-flash-tts-preview` works on both; the Gemini API shuts that preview model down on December 18, 2026 and names `gemini-3.8-flash-lite-tts` as its replacement.
 - **Gemini 3.8 TTS models**: Gemini 3.8 TTS models (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`) treat the input text as a verbatim transcript. Momentary vocal events use angle-bracket tags inline (e.g., `<laugh>`, `<sigh>`, `<short pause>`), while sustained delivery style belongs in the `prompt` setting. Older Gemini models use square-bracket tags (e.g., `[sigh]`, `[whispering]`) in the text instead. Requires google-genai >= 2.25.0.
 - **Backend selection**: Pass `api_key` to use the GenAI backend, or `credentials`/`credentials_path` for Google Cloud. Use `use_genai=True` to force the GenAI backend explicitly.
 - **Gemini multi-speaker**: Use `multi_speaker=True` with `speaker_configs` to generate conversations between multiple voices (Google Cloud backend only). Markup text with speaker aliases to control which voice speaks.
@@ -74988,23 +75051,23 @@ messages and raw audio responses. Use `RimeTTSService` instead.
 
 Runtime-configurable settings passed via the `settings` constructor argument using `RimeTTSService.Settings(...)`. These can be updated mid-conversation with `TTSUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter                  | Type              | Default  | Description                                                                                                  |
-| -------------------------- | ----------------- | -------- | ------------------------------------------------------------------------------------------------------------ |
-| `model`                    | `str`             | `"coda"` | Model identifier. _(Inherited.)_                                                                             |
-| `voice`                    | `str`             | `None`   | Voice identifier. _(Inherited.)_                                                                             |
-| `language`                 | `Language \| str` | `None`   | Language for synthesis. _(Inherited.)_                                                                       |
-| `segment`                  | `str`             | `None`   | Segment type for synthesis.                                                                                  |
-| `speedAlpha`               | `float`           | `None`   | Speed alpha parameter.                                                                                       |
-| `reduceLatency`            | `bool`            | `None`   | Whether to reduce latency. Sent only when `model` is not `"coda"`.                                           |
-| `pauseBetweenBrackets`     | `bool`            | `None`   | Pause between brackets. Sent only when `model` is not `"coda"`.                                              |
-| `phonemizeBetweenBrackets` | `bool`            | `None`   | Phonemize between brackets. Sent only when `model` is not `"coda"`.                                          |
-| `noTextNormalization`      | `bool`            | `None`   | Disable text normalization. Sent only when `model` is not `"coda"`.                                          |
-| `saveOovs`                 | `bool`            | `None`   | Save out-of-vocabulary words. Sent only by `RimeTTSService`, and only when `model` is not `"coda"`.          |
-| `inlineSpeedAlpha`         | `str`             | `None`   | Inline speed alpha. Sent only by `RimeHttpTTSService`. With `RimeTTSService`, use `INLINE_SPEED()` instead.  |
-| `repetition_penalty`       | `float`           | `None`   | Token repetition penalty (coda only, 1.0-2.0).                                                               |
-| `temperature`              | `float`           | `None`   | Sampling temperature (coda only, 0.0-1.0).                                                                   |
-| `top_p`                    | `float`           | `None`   | Cumulative probability threshold (coda only, 0.0-1.0).                                                       |
-| `timeScaleFactor`          | `float`           | `None`   | Audio playback speed factor (coda only). Values above 1.0 slow down the audio; values below 1.0 speed it up. |
+| Parameter                  | Type              | Default  | Description                                                                                                                   |
+| -------------------------- | ----------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `model`                    | `str`             | `"coda"` | Model identifier. _(Inherited.)_                                                                                              |
+| `voice`                    | `str`             | `None`   | Voice identifier. _(Inherited.)_                                                                                              |
+| `language`                 | `Language \| str` | `None`   | Language for synthesis. _(Inherited.)_                                                                                        |
+| `segment`                  | `str`             | `None`   | Segment type for synthesis.                                                                                                   |
+| `speedAlpha`               | `float`           | `None`   | Speed alpha parameter.                                                                                                        |
+| `reduceLatency`            | `bool`            | `None`   | Whether to reduce latency. Sent only when `model` is not `"coda"`.                                                            |
+| `pauseBetweenBrackets`     | `bool`            | `None`   | Pause between brackets. Sent only when `model` is not `"coda"`.                                                               |
+| `phonemizeBetweenBrackets` | `bool`            | `None`   | Phonemize between brackets. Sent only when `model` is not `"coda"`.                                                           |
+| `noTextNormalization`      | `bool`            | `None`   | Disable text normalization. Sent only when `model` is not `"coda"`.                                                           |
+| `saveOovs`                 | `bool`            | `None`   | Save out-of-vocabulary words. Sent only by `RimeTTSService`, and only when `model` is not `"coda"`.                           |
+| `inlineSpeedAlpha`         | `str`             | `None`   | Inline speed alpha. Sent only by `RimeHttpTTSService`. With `RimeTTSService`, use `INLINE_SPEED()` instead.                   |
+| `repetition_penalty`       | `float`           | `None`   | Token repetition penalty (coda only, 1.0-2.0).                                                                                |
+| `temperature`              | `float`           | `None`   | Sampling temperature (coda only, 0.0-1.0).                                                                                    |
+| `top_p`                    | `float`           | `None`   | Cumulative probability threshold (coda only, 0.0-1.0).                                                                        |
+| `timeScaleFactor`          | `float`           | `None`   | Audio playback speed factor, used by `coda` and `mistv3`. Values above 1.0 slow down the audio; values below 1.0 speed it up. |
 
 #### RimeV1TTSService Settings
 
@@ -75668,7 +75731,7 @@ async with aiohttp.ClientSession() as session:
 ## Notes
 
 - **Model default**: `bulbul:v3` is the default model. The previous `bulbul:v2` is deprecated since 1.9.0: Sarvam's API rejects it.
-- **Model differences**: `bulbul:v2` supported pitch and loudness control; `bulbul:v3` supports temperature control but does not support pitch or loudness. `bulbul:v4-flash` is a low-latency model that supports pitch, loudness, and pace (0.5 to 2.0) but ignores temperature. Unsupported parameters are not sent; setting one at construction logs a warning.
+- **Model differences**: `bulbul:v3` and `bulbul:v4-flash`, a low-latency model, both support pace, pitch, loudness, and temperature. Deprecated `bulbul:v2` supported pitch and loudness but not temperature. Unsupported parameters are not sent; setting one at construction logs a warning.
 - **bulbul:v4-flash speakers**: `bulbul:v4-flash` has its own speaker catalogue, listed in Sarvam's documentation; the `bulbul:v3` speaker names are not accepted. The default is `shubh_en_narration_gentle`.
 - **Changing models at runtime**: Updating `model` through `TTSUpdateSettingsFrame` switches to the new model's capabilities and resets the voice to the new model's default unless you also set `voice`. `SarvamTTSService` reconnects its WebSocket, since the model is part of the connection URL.
 - **Default voice**: v3 defaults to `shubh`; deprecated v2 defaulted to `anushka`.
@@ -76340,6 +76403,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 | `content_filter`                | `str`             | `None`               | Check text against Smallest's profanity word list before synthesis. `"reject"` fails the request with a `CONTENT_FILTER_BLOCKED` error and synthesizes nothing; `"flag"` synthesizes normally and records the match; `"redact"` drops the matched term and speaks the rest, failing like `"reject"` when nothing is left to speak. When `None`, the API default (off) applies. |
 | `date_format`                   | `str`             | `None`               | Order to read all-numeric dates in, independent of the voice: `"EU"` reads `05/03/2024` day-first, `"US"` month-first. When `None`, the API default (`"US"`) applies.                                                                                                                                                                                                          |
 | `number_pronunciation_language` | `Language \| str` | `None`               | Language used to read numerals, currency, times, and dates, independent of the synthesis `language`. When `None`, they are read in the synthesis language.                                                                                                                                                                                                                     |
+| `complete_backoff_ms`           | `float`           | `None`               | How long, in milliseconds (0–10000), the server waits after the last audio chunk before sending the `complete` status that ends the generation and the service's TTS metrics. When `None`, the API default (4000 ms) applies.                                                                                                                                                  |
 
 ## Usage
 
@@ -76812,15 +76876,15 @@ Before using `SpeechifyHttpTTSService`, you need:
 
 Runtime-configurable settings passed via the `settings` constructor argument using `SpeechifyHttpTTSService.Settings(...)`. These can be updated mid-conversation with `TTSUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter                | Type                 | Default     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------ | -------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `voice`                  | `str`                | `geffen_32` | Voice identifier (e.g., `geffen_32`, `beatrice_32`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `model`                  | `str`                | `simba-3.5` | Model identifier. `simba-3.5` covers 48 languages, English included.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `language`               | `Language \| str`    | `None`      | Language for synthesis. Supported: DE, EN, ES, FR, IT, PT. _(Inherited.)_                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `loudness_normalization` | `bool \| None`       | `None`      | Whether to normalize audio loudness to a standard level. Adds latency.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `text_normalization`     | `bool \| None`       | `None`      | Whether to spell out numbers, dates, and similar tokens before synthesis. Adds latency.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `safety_identifier`      | `str \| None`        | `None`      | Stable, opaque end-user identifier (1 to 64 characters of letters, digits, and `. _ - : \| + / =`) so Speechify can rate-limit or block one user instead of the whole workspace. Use a keyed hash of an internal user id, never personal data such as an email address, which Speechify rejects.                                                                                                                                                                                                                                                                                                                          |
-| `pronunciations`         | `list[dict] \| None` | `None`      | How specific words should be spoken, up to 200 entries. Each entry has the `text` to match and exactly one of `ipa` (phones from the model's set, for a single word) or `alias` (replacement text), plus an optional `case_sensitive`. Applied on `simba-3.5` in the languages Speechify lists under `pronunciation_languages` in `GET /v1/audio/models`, which excludes English; other models or languages return `pronunciations_unsupported`. If this doesn't give the results you want, try `replace_text` rules through the `text_transforms` parameter, which Pipecat applies before the text reaches the provider. |
+| Parameter                | Type                 | Default     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------ | -------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `voice`                  | `str`                | `geffen_32` | Voice identifier (e.g., `geffen_32`, `beatrice_32`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `model`                  | `str`                | `simba-3.5` | Model identifier. `simba-3.5` covers 48 languages, English included.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `language`               | `Language \| str`    | `None`      | Language for synthesis. Supported: DE, EN, ES, FR, IT, PT. _(Inherited.)_                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `loudness_normalization` | `bool \| None`       | `None`      | Whether to normalize audio loudness to a standard level. Adds latency.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `text_normalization`     | `bool \| None`       | `None`      | Whether to spell out numbers, dates, and similar tokens before synthesis. Adds latency.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `safety_identifier`      | `str \| None`        | `None`      | Stable, opaque end-user identifier (1 to 64 characters of letters, digits, and `. _ - : \| + / =`) so Speechify can rate-limit or block one user instead of the whole workspace. Use a keyed hash of an internal user id, never personal data such as an email address, which Speechify rejects.                                                                                                                                                                                                                                                                                                                               |
+| `pronunciations`         | `list[dict] \| None` | `None`      | How specific words should be spoken, up to 200 entries. Each entry has the `text` to match and exactly one of `ipa` (phones from the request language's set, for a single word) or `alias` (replacement text), plus an optional `case_sensitive`. Applied on `simba-3.5` in the languages Speechify lists under `pronunciation_languages` in `GET /v1/audio/models`, English included; other models or languages return `pronunciations_unsupported`. If this doesn't give the results you want, try `replace_text` rules through the `text_transforms` parameter, which Pipecat applies before the text reaches the provider. |
 
 ## Usage
 
@@ -85799,6 +85863,153 @@ See the [complete example](https://github.com/SpatialReal-ai/spatialreal-example
 Tested with Pipecat v1.15.0 (Python 3.11 to 3.14) on Daily and LiveKit. Check the
 [source repository](https://github.com/SpatialReal-ai/pipecat-spatialreal) for
 the latest compatibility notes.
+
+# Stork Live Avatar
+Source: https://docs.pipecat.ai/api-reference/server/services/video/stork.md
+
+StorkLiveAvatar gives a Pipecat voice bot a lip-synced face that the visitor's browser draws itself, free for unlimited sessions with no per-minute charge.
+
+## Overview
+
+[Stork Live](https://www.stork.ai/live) is a talking avatar that the visitor's browser
+draws itself. The avatar is a file of about 8 MB. A small model in the page moves the
+lips from the audio track the page already receives from your bot. The bot keeps its
+own STT, LLM, TTS and transport: the pipeline carries no video frames, and the bot's
+audio is not changed.
+
+`StorkLiveAvatar` is a pass-through processor. It tells the page which face to draw,
+with a `stork-avatar` RTVI server message, sent when a client connects and each time
+the bot starts to speak. The bot calls no external service and needs no API key,
+and nothing is billed per minute. In the page, the `stork-live` client reports each
+session to Stork with a free site key (see Prerequisites). The library faces are
+free and carry a "Powered by stork.ai" mark.
+
+In the page, `attachToPipecat(client, canvas)` from the open source `stork-live` npm
+package draws the named face and follows the bot's audio track. The lips follow
+whatever audio the bot sends, so an interruption needs nothing special: when the bot
+stops, the lips stop.
+
+<Warning>
+  The face is drawn by the `stork-live` web client in your page. A client
+  without it, such as Pipecat's prebuilt UI, plays the bot's voice but shows no
+  face. See [Browser](#browser).
+</Warning>
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/jupiterspins/stork-live/tree/main/integrations/pipecat"
+  >
+    Source code, the example bot and page, tests and issues
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-stork/"
+  >
+    The `pipecat-stork` package on PyPI
+  </Card>
+  <Card
+    title="Web Client"
+    icon="code"
+    href="https://github.com/jupiterspins/stork-live"
+  >
+    The Apache-2.0 client that draws the avatar, with TypeScript types
+  </Card>
+  <Card title="Try It" icon="play" href="https://www.stork.ai/live">
+    Talk to the avatar in your browser, no sign-up
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-stork
+```
+
+The page loads the web client from npm (`npm install stork-live`) or from a CDN at
+`https://cdn.jsdelivr.net/npm/stork-live@0.2/src/pipecat.js`.
+
+## Prerequisites
+
+Nothing for the bot. For the page on a real site, a free site key from
+[stork.ai/dashboard/live](https://www.stork.ai/dashboard/live), passed as `siteKey`;
+on localhost none is needed. The client reports the key, the face and its version
+when an avatar is mounted, and how long it speaks; nothing about the visitor. RTVI
+must be enabled on the task, which is Pipecat's default.
+
+### Environment Variables
+
+- `STORK_AVATAR` (optional): the avatar to draw when the constructor is given none
+
+## Configuration
+
+<ParamField path="avatar" type="str" default='"a"'>
+  A face from the free library (`"a"` to `"d"`), or the https address of an
+  avatar file of your own, without its extension. Falls back to `STORK_AVATAR`,
+  then `"a"`.
+</ParamField>
+
+`await avatar.set_avatar("c")` switches the face during a call.
+
+## Usage
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat_stork import StorkLiveAvatar
+
+avatar = StorkLiveAvatar(avatar="a")
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        avatar,  # names the face; passes every frame through
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+## Browser
+
+```javascript
+import { attachToPipecat } from "stork-live/pipecat";
+
+// in a click handler, so the browser allows sound
+const audioContext = new AudioContext({ sampleRate: 16000 });
+
+const client = new PipecatClient({
+  transport: new SmallWebRTCTransport(),
+  enableMic: true,
+});
+const face = attachToPipecat(client, document.querySelector("canvas"), {
+  audioContext,
+  siteKey: "pk_stork_…", // free; not needed on localhost
+});
+await client.connect({ webrtcUrl: "/api/offer" });
+```
+
+The avatar plays the bot's voice itself, about a third of a second late, so lips and
+sound line up. Do not also attach the bot's audio track to an `<audio>` element, or
+the voice is heard twice.
+
+## Notes
+
+- The avatar shows head and shoulders at 512 pixels. The lip model was trained on English.
+- If the named face cannot be loaded, the page reports the error and draws the default face.
+- An avatar of your own, made from one photo and without the mark, is a paid option; see [stork.ai/live](https://www.stork.ai/live).
+
+## Compatibility
+
+Tested with Pipecat v1.17.0, `@pipecat-ai/client-js` 1.18 and
+`@pipecat-ai/small-webrtc-transport` 1.11 in Chrome.
 
 # Talksign Sign Language Avatar
 Source: https://docs.pipecat.ai/api-reference/server/services/video/talksign.md
@@ -100160,7 +100371,7 @@ Grouped by what they are for; only the account group is ever required.
 
 - `SIP_USER`, `SIP_PASS`, `SIP_DOMAIN`: An existing SIP account; set these to run against your own registrar. Without `SIP_USER` and `SIP_DOMAIN`, and no `sip_client` in the body, a temporary Daily SIP client is provisioned.
 - `DAILY_API_KEY`: Needed only when the runner provisions that client. `DAILY_API_URL` (Optional) overrides the API URL.
-- `SIP_TRANSPORT` (Optional): `udp`, `tcp`, or `tls`. Defaults to `udp` for an account from the environment and `tls` for a provisioned client or a body account; a `transport` in the body wins. Use `tls` whenever the registrar offers it.
+- `SIP_TRANSPORT` (Optional): `udp`, `tcp`, or `tls`. Defaults to `udp` for an account from the environment and `tls` for a provisioned client or a body account; a `transport` in the body wins. Use `tls` whenever the registrar offers it. Over TLS the server's certificate is verified; for a server with a private or self-signed certificate, set `SIP_CA_FILE` to its CA certificate.
 - `SIP_AUTH_USER` (Optional): The digest username when it differs from `SIP_USER`; carrier credential lists are the usual case.
 - `SIP_REG_INTERVAL` (Optional): Seconds between registration refreshes; default 240, which fits common cloud NAT idle timeouts. Lower it for a NAT that drops idle connections sooner. `0` disables registration: trunk mode, for a carrier that authenticates each INVITE instead.
 
@@ -100171,12 +100382,14 @@ Grouped by what they are for; only the account group is ever required.
 - `SIP_AUDIO_CODECS` (Optional): Comma-separated codec preference list by stack name, for example `opus/48000/2,PCMU/8000/1`. Set it to match what the far end offers; PSTN trunks are `PCMU` and `PCMA`.
 - `SIP_JITTER_BUFFER` (Optional): `off`, `fixed:MIN-MAX`, or `adaptive:MIN-MAX` in milliseconds; default a fixed 40-60 ms. Raise the minimum on a jittery path (choppy audio, `on_dialin_warning` reports); lower it on a clean one to shave latency.
 - `SIP_RTP_TIMEOUT` (Optional): Seconds without received RTP before the call is closed as dead; default 0 (off). Set it (30, say) for peers that can vanish without a BYE.
+- `SIP_MEDIA_ENCRYPTION` (Optional): `none` (default) or `srtp`. `srtp` encrypts every call with SRTP and refuses a received call that offers none; `none` still encrypts a received call whose caller offers SRTP. Any other value raises `ValueError`.
 
 **Deployment**
 
 - `SIP_INSTANCE_ID` (Optional): A stable UUID identifying this endpoint across restarts (RFC 5626 `+sip.instance`). Set it so a restarted bot replaces its own registration instead of leaving a stale one that still receives calls.
 - `SIP_NET_INTERFACE` (Optional): Restrict the stack to one local interface, by name or address: `127.0.0.1` for a registrar on loopback, or one address of a multi-homed host.
-- `SIP_PORT` (Optional): A fixed local SIP port for UDP and TCP, with TLS on the next one. Unset binds an ephemeral port, which suits a registering bot; set it for trunk mode (`SIP_REG_INTERVAL=0`) behind a carrier that routes to a fixed `host:port`. Must be an integer.
+- `SIP_PORT` (Optional): A fixed local SIP port for UDP and TCP; a peer cannot open a TLS connection to it. Unset binds an ephemeral port, which suits a registering bot; set it for trunk mode (`SIP_REG_INTERVAL=0`) behind a carrier that routes to a fixed `host:port`. Must be an integer.
+- `SIP_EXTRA_CONFIG` (Optional): Semicolon-separated raw lines for the SIP stack's configuration (`key value`), for stack settings with no variable of their own; see `extra_config` in the [SIPConnection reference](/api-reference/server/services/transport/sip#sipconnection). `sip_verify_server no` turns TLS certificate verification off, for a development server only.
 
 **Debugging**
 
@@ -103044,8 +103257,11 @@ No extra install: `num2words`, which the number-expanding transforms depend on, 
   becomes `"minus five dollars"`. Amounts with Indian lakh/crore digit grouping
   are read as one number, so `"₹1,00,000"` becomes `"one hundred thousand
   rupees"`. The dash of a range between two amounts is read as "to", so
-  `"$10-$20"` becomes `"ten dollars to twenty dollars"`. A spaced dash before a
-  single amount, as in `"Latte - $4.50"`, is left as written.
+  `"$10-$20"` becomes `"ten dollars to twenty dollars"`. With an unspaced dash,
+  the symbol may be written once, so `"$10-20"` reads the same, and a scale on
+  the last amount applies to both, so `"$20-30 million"` becomes `"twenty
+  million dollars to thirty million dollars"`. A spaced dash before a single
+  amount, as in `"Latte - $4.50"`, is left as written.
 </ParamField>
 
 <ParamField path="expand_percentages" type="bool" default="True">
@@ -103092,16 +103308,18 @@ No extra install: `num2words`, which the number-expanding transforms depend on, 
   Expand bare numeric digits into words. Off by default, because plenty of
   numbers are clearer read as digits — a room number, a year, a version. A minus
   sign touching the number is read as "minus", so `"-5"` becomes `"minus five"`.
-  Hyphens in ranges, phone numbers, dates, and words such as `"COVID-19"` are
-  left as written, as are dotted sequences such as versions (`"1.2.3"`) and IP
-  addresses, and clock times and ratios (`"9:05"`, `"3:1"`).
+  Indian lakh/crore digit grouping is read as one number, so `"1,00,000"`
+  becomes `"one hundred thousand"`. Hyphens in ranges, phone numbers, dates, and
+  words such as `"COVID-19"` are left as written, as are dotted sequences such
+  as versions (`"1.2.3"`) and IP addresses, and clock times and ratios
+  (`"9:05"`, `"3:1"`).
 </ParamField>
 
 <ParamField path="number_digit_cutoff" type="int | None" default="None">
   Numbers above this value are read digit by digit instead of as a quantity,
-  unless written with thousand separators (`"5,000"`), which are always read as
-  words. Only applies when `expand_numbers=True`. `None` expands every number as
-  words.
+  unless written with digit grouping (`"5,000"` or `"1,00,000"`), which are
+  always read as words. Only applies when `expand_numbers=True`. `None` expands
+  every number as words.
 </ParamField>
 
 <ParamField
@@ -110107,6 +110325,18 @@ async def on_job_update_requested(self, message: BusJobUpdateRequestMessage) -> 
 
 Called when the requester asks for a progress update. Override to send back a progress update via `send_job_update()`.
 
+### on_job_group_created
+
+```python
+async def on_job_group_created(self, group: JobGroup) -> None
+```
+
+Called when this agent creates a job group, after its agents are ready and before the job requests are sent. If it raises or is cancelled, the group is cancelled and the error reaches the caller that dispatched the job.
+
+| Parameter | Type                                                       | Description           |
+| --------- | ---------------------------------------------------------- | --------------------- |
+| `group`   | [`JobGroup`](/api-reference/server/workers/types#jobgroup) | The created job group |
+
 ### on_job_completed
 
 ```python
@@ -114061,6 +114291,8 @@ The `APIRequest` object should have the following shape:
 
 During the `startBot()` process, the transport state will transition through the states: "authenticating" and "authenticated".
 
+Before calling your endpoint, `startBot()` turns the devices on as [`connect()`](#connect) would, so any permission prompt appears before the wait for the bot. The `connect()` that follows doesn't turn them on again.
+
 ```javascript
 try {
   await pcClient.startBot({
@@ -114104,6 +114336,8 @@ try {
 ```
 
 During the connection process, the transport state will transition through the following states: "connecting", "connected", "ready".
+
+`connect()` turns the devices on according to the `enableMic` and `enableCam` [constructor options](/api-reference/client/js/client-constructor), on every connection, including one after `disconnect()`. The exception is a pre-join experience: once your app calls `initDevices()`, `enableMic()`, or `enableCam()` while not in a session, `connect()` leaves the devices as the app set them, for the life of the client. A device that fails to start doesn't stop the connection; [`mediaState`](#mediastate) reports the failure.
 
 <Note>
   Calling `connect()` asynchronously will resolve when the bot and client signal
@@ -114211,7 +114445,7 @@ Sends a custom request to the bot and expects a response. This is useful for que
 
 `async initDevices(): Promise<void>`
 
-Initializes the media device selection machinery, based on `enableCam`/`enableMic` selections and defaults (i.e. turns on the local cam/mic). This method can be called before `connect()` to test and switch between camera and microphone sources.
+Initializes the media device selection machinery, based on `enableCam`/`enableMic` selections and defaults (i.e. turns on the local cam/mic). This method can be called before `connect()` to test and switch between camera and microphone sources; [`connect()`](#connect) then leaves the devices as they are.
 
 ```typescript
 await pcClient.initDevices();
@@ -114220,9 +114454,10 @@ await pcClient.initDevices();
 It drives [`mediaState`](#mediastate): both devices move to `initializing` on entry, then to `granted` for each device the transport reports as acquired. A device that isn't acquired falls back to `uninitialized`. On failure the underlying error classifies the affected devices and is re-thrown, so callers still see it.
 
 <Note>
-  Calling `initDevices()` again after a failure is the recovery path: a second
-  call re-enters `initializing` and reclassifies. There is no separate retry
-  method.
+  `initDevices()` runs once between sessions. After any `initDevices()`,
+  `enableMic()`, `enableCam()`, or `connect()`, further calls only re-send the
+  available mics, cams, and speakers until the session ends. To recover a device
+  that failed to start, call `enableMic(true)` or `enableCam(true)`.
 </Note>
 
 ### getAllMics()
@@ -114376,7 +114611,7 @@ pcClient.enableScreenShare(true);
 
 `isMicEnabled: boolean`
 
-An accessor to determine if the client's microphone is enabled.
+An accessor to determine if the client's microphone is enabled. Until the client's first device call, `startBot()`, or `connect()`, it reports the `enableMic` constructor option, so a pre-join UI can show the right state before the mic starts. After that it reports whether the mic is on.
 
 ```typescript
 const micEnabled = pcClient.isMicEnabled;
@@ -114386,7 +114621,7 @@ const micEnabled = pcClient.isMicEnabled;
 
 `isCamEnabled: boolean`
 
-An accessor to determine if the client's camera is enabled.
+An accessor to determine if the client's camera is enabled. Until the client's first device call, `startBot()`, or `connect()`, it reports the `enableCam` constructor option, or `false` when the transport can't send video. After that it reports whether the camera is on.
 
 ```typescript
 const camEnabled = pcClient.isCamEnabled;
@@ -114551,7 +114786,7 @@ The node the bot's conversation flow, built with Pipecat Flows, is in: the data 
 
 Whether `initDevices()` still has work to do: `true` while any device you opted into with `enableMic` / `enableCam` is still `uninitialized`. Devices you opted out of stay `uninitialized` by design and don't count.
 
-`connect()` and `startBot()` use this internally to decide whether to run an implicit `initDevices()`; it's public so your own code can branch on the same rule.
+Use it to decide whether to show a device prompt. `connect()` and `startBot()` don't consult it.
 
 ## Tracks (Audio and Video)
 
@@ -115819,10 +116054,10 @@ Your transport instance goes through a series of states during its lifecycle. Th
   <Step title="Initializing">
     Transport is being initialized. This occurs in response to a
     `pcClient.initDevices()` call, where the transport is being set up in order
-    to enumerate local media devices. `connect()` and `startBot()` call
-    `initDevices()` for you when
-    [`needsInit()`](/api-reference/client/js/client-methods#needsinit) is
-    `true`; otherwise they skip this state.
+    to enumerate local media devices. `connect()` and `startBot()` also pass
+    through this state when they initialize the devices for you, which they skip
+    if the app [set them up before
+    connecting](/api-reference/client/js/client-methods#connect).
   </Step>
   <Step title="Initialized">
     Transport has been initialized and is ready to connect. This state is
@@ -125445,6 +125680,8 @@ When no image is specified, the CLI will offer to build your agent using [Pipeca
 If the agent name already exists, you'll be prompted to confirm the update. Use `--force` to skip this prompt and also force a new deployment even if the configuration hasn't changed (replacing all running pods).
 
 This command will wait for the active deployment / revision to enter a ready state before returning. If the deployment fails, the command will exit with an [error](/pipecat-cloud/fundamentals/error-codes) with more information.
+
+Once the agent is ready, the command prints a link to its Sandbox in the dashboard, where you can talk to the agent in your browser. If your organization has no public API key, which the Sandbox needs, it also prints the [`organizations keys create`](/api-reference/cli/cloud/organizations#keys-create) command. With `--output json`, the result includes the link as `sandboxUrl`, or `null` if the deployment isn't ready.
 
 ## Usage
 

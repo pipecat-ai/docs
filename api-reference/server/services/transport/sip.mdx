@@ -45,6 +45,7 @@ The fastest way to hear the transport is that zero-configuration path: with `DAI
 
 ```python
 from pipecat.transports.sip.connection import SIPConnection
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption
 from pipecat.transports.sip.transport import SIPParams, SIPTransport
 ```
 
@@ -79,9 +80,9 @@ from pipecat.transports.sip.transport import SIPParams, SIPTransport
 
 ### SIPConnection
 
-A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on. Its constructor arguments are plain types; the underlying binding never appears in application code.
+A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.media_encrypted` reports whether the active call's audio is encrypted with SRTP, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on. `transport.connection` returns it, including when [`create_transport()`](#creating-the-transport-with-the-runner) built it. Its constructor arguments are plain types; the underlying binding never appears in application code.
 
-One connection serves one transport instance, since the transport binds its handlers to the connection it is given. Connections that share a `user` and `domain` share one registration: an inbound call goes to the first idle connection, and a call that finds every connection busy is refused with 486. Those connections must agree on `transport`, `registrar`, `password`, `auth_user`, `audio_codecs`, `dtmf_mode`, and `extra_params`.
+One connection serves one transport instance, since the transport binds its handlers to the connection it is given. Connections that share a `user` and `domain` share one registration: an inbound call goes to the first idle connection, and a call that finds every connection busy is refused with 486. Those connections must agree on `transport`, `registrar`, `password`, `auth_user`, `audio_codecs`, `dtmf_mode`, `media_encryption`, and `extra_params`.
 
 All parameters are keyword-only. Parameters marked runtime-wide configure the SIP stack the whole process shares; the first connection to connect fixes them, and a later connection that disagrees raises `ValueError`.
 
@@ -103,7 +104,11 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 </ParamField>
 
 <ParamField path="transport" type="str" default='"udp"'>
-  SIP transport: `"udp"`, `"tcp"`, or `"tls"`.
+  SIP transport: `"udp"`, `"tcp"`, or `"tls"`. Over TLS the server's certificate
+  must chain to a trusted CA and name the host connected to, or registration and
+  calls fail. For a server with a private or self-signed certificate, set the
+  `SIP_CA_FILE` environment variable to its CA certificate; a server reached by
+  IP address needs a certificate that carries that address.
 </ParamField>
 
 <ParamField path="registrar" type="str | None" default="None">
@@ -128,6 +133,18 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 
 <ParamField path="dtmf_mode" type="str" default='"rtpevent"'>
   How DTMF is sent: `"rtpevent"`, `"info"`, or `"auto"`.
+</ParamField>
+
+<ParamField
+  path="media_encryption"
+  type="SIPMediaEncryption"
+  default="SIPMediaEncryption.NONE"
+>
+  Call media encryption. `NONE` places unencrypted calls and accepts a received
+  call either way, encrypting it with SRTP when the caller offers it. `SRTP`
+  encrypts every call and refuses a received call that offers no SRTP with 488
+  before the bot sees it. The SRTP keys travel in the signaling, so pair `SRTP`
+  with `transport="tls"`.
 </ParamField>
 
 <ParamField path="extra_params" type="tuple | None" default="None">
@@ -164,12 +181,13 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 <ParamField path="sip_port" type="int | None" default="None">
   The local SIP port, from 1 to 65535, for example `5060`. The stack binds it on
   each interface it uses, so `net_interface` decides the addresses. UDP and TCP
-  listen on this port and TLS on the next one (`5060` gives TLS on `5061`).
-  `None` binds an ephemeral port, which suits a registering connection. Set it
-  for trunk mode (`reg_interval=0`) behind a carrier that routes calls to a
-  fixed `host:port`. Interface discovery skips loopback, so a test with both
-  ends on one machine also needs `net_interface="127.0.0.1"`. A fixed port does
-  not cross NAT, and bots that share a host need distinct ports. Runtime-wide.
+  listen on this port; a peer cannot open a TLS connection to the bot, so a
+  fixed port takes no inbound calls over TLS. `None` binds an ephemeral port,
+  which suits a registering connection. Set it for trunk mode (`reg_interval=0`)
+  behind a carrier that routes calls to a fixed `host:port`. Interface discovery
+  skips loopback, so a test with both ends on one machine also needs
+  `net_interface="127.0.0.1"`. A fixed port does not cross NAT, and bots that
+  share a host need distinct ports. Runtime-wide.
 </ParamField>
 
 <ParamField path="expose_headers" type="tuple" default="()">
@@ -182,8 +200,10 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
 </ParamField>
 
 <ParamField path="rtp_timeout" type="int" default="0">
-  Seconds without received RTP after which a call is closed with reason `"rtp
-  stream error"`. Held and send-only streams are not checked. `0` disables
+  Seconds without received RTP or RTCP on a stream, video included, after which
+  a call is closed with reason `"rtp timeout"`. A stream that is not receiving
+  (held, send-only) is not checked, but its clock keeps running, so a hold
+  longer than the timeout can close the call as it resumes. `0` disables
   detection. Runtime-wide.
 </ParamField>
 
@@ -215,6 +235,15 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
   Log every SIP message sent and received, verbatim. The trace contains call
   metadata and digest authentication material, so leave it off in production.
   Runtime-wide.
+</ParamField>
+
+<ParamField path="extra_config" type="tuple | None" default="None">
+  Raw lines for the SIP stack's configuration, each a `"key value"` string in
+  baresip's config syntax, for stack settings Pipecat does not model. They come
+  after the lines the other parameters produce, and the stack reads the first
+  line for a setting, so a line for a setting a parameter already makes is
+  ignored. `("sip_verify_server no",)` turns TLS certificate verification off,
+  for a development server only. Runtime-wide.
 </ParamField>
 
 <ParamField path="route_inbound" type="bool" default="True">
@@ -267,6 +296,21 @@ async def bot(runner_args):
     transport = await create_transport(runner_args, transport_params)
 ```
 
+### Screening Inbound Calls
+
+With `auto_answer=False`, a call rings until the bot answers or refuses it on the connection's `incoming` event:
+
+```python
+transport = SIPTransport(connection, SIPParams(auto_answer=False))
+
+@transport.connection.event_handler("incoming")
+async def on_incoming(connection, data):
+    if data["sipFrom"] in blocked:
+        await connection.reject(603)
+    else:
+        await connection.answer()
+```
+
 ### Video
 
 Calls made or answered with a video direction enabled carry VP8 video. Video crosses the pipeline as RGB `InputImageRawFrame` and `OutputImageRawFrame`. With `video_out_enabled`, the transport sets the call's video size and frame rate from `video_out_width`, `video_out_height`, and `video_out_framerate`. A peer that declines video leaves a working audio call.
@@ -300,6 +344,14 @@ await transport.stop_dialout(participant_id) -> str | None
 
 Hangs up the dial-out call whose session id is `participant_id`.
 
+### set_hangup_headers
+
+```python
+await transport.set_hangup_headers(headers) -> str | None
+```
+
+Sets custom headers, a dict of names to values, for the BYE the bot sends when it ends the call: on an `EndFrame`, on `stop_dialout()`, or when the pipeline is cancelled. Each call replaces the headers set before, and `None` clears them. Returns an error before the call is answered, or for a header that cannot be sent: a name that is empty or holds a colon or space, a header the stack writes itself (`Via`, `From`, `To`, `Call-ID`, `CSeq`, `Max-Forwards`, `Content-Length`), a value that is `None` or spans lines, or headers totalling 2048 bytes or more. The headers belong to the active call and are not sent when the far end hangs up first.
+
 ### send_dtmf
 
 ```python
@@ -314,7 +366,7 @@ Sends DTMF tones on the active call. `settings` takes `tones` (the digits), and 
 await transport.sip_refer(settings) -> str | None
 ```
 
-Sends a SIP REFER that asks the caller to call `settings["toEndPoint"]` (blind transfer). On success the call closes. Takes an optional `sessionId`.
+Sends a SIP REFER that asks the caller to call `settings["toEndPoint"]` (blind transfer). On success the call closes. Takes an optional `sessionId`, and an optional `sipHeaders` dict of headers, such as `User-to-User`, that the caller is asked to put on the call it places. Put all headers in `sipHeaders`: given with a `toEndPoint` that already carries headers after a `?`, it returns an error.
 
 ### sip_attended_transfer
 
@@ -322,7 +374,7 @@ Sends a SIP REFER that asks the caller to call `settings["toEndPoint"]` (blind t
 await transport.sip_attended_transfer(settings) -> str | None
 ```
 
-Dials `settings["toEndPoint"]` on a consult leg, waits for it to answer, then sends a REFER with a Replaces header so the two peers connect directly. Both of the bot's legs close, and the active call's close is reported with reason `"transferred"`. If the transfer fails, the original call resumes. Takes an optional `sessionId`.
+Dials `settings["toEndPoint"]` on a consult leg, waits for it to answer, then sends a REFER with a Replaces header so the two peers connect directly. Both of the bot's legs close, and the active call's close is reported with reason `"transferred"`. If the transfer fails, the original call resumes. Takes an optional `sessionId`, and an optional `sipHeaders` dict of headers sent on the consult call to the target.
 
 `sip_refer()` and `sip_attended_transfer()` need a peer that processes REFER, such as a SIP PBX or registrar (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk.
 
@@ -333,6 +385,14 @@ await transport.sip_call_transfer(settings) -> str | None
 ```
 
 Always returns an error; Daily's cloud-mediated transfer has no SIP equivalent. Use `sip_refer()` or `sip_attended_transfer()`.
+
+### SIPConnection.reject
+
+```python
+await connection.reject(status=486, reason=None, headers=None)
+```
+
+Refuses the ringing inbound call with a SIP status from 300 to 699: `486` (busy, the default), `480` (unavailable for now), `503` (try elsewhere), or `603` (declined), for example. `reason` overrides the standard reason phrase, and `headers` adds headers to the response, such as `{"Retry-After": "30"}`. Unlike the transport's methods, it raises: `ValueError` for a status outside that range or a header that cannot be sent.
 
 ### Video control
 
@@ -360,6 +420,7 @@ Three conditions apply. The call must already carry a video stream, dialed with 
 
 - **Transfers**: A transfer that succeeds closes the bot's side of the call. `sip_call_transfer` is not supported.
 - **Trunk mode**: `reg_interval=0` is independent of `SIPParams.trunk`, which only builds `sip:+E164@trunk` URIs from `phoneNumber`. PSTN trunking typically uses both. Treat `on_connected` as the ready signal, since `on_dialin_ready` does not fire.
+- **Channels**: `audio_in_channels` and `audio_out_channels` accept `1` or `2`; any other value raises `ValueError`. The transport converts between them and the channel count of the call's codec, through mono when the sample rate also changes, so two channels stay distinct only when the pipeline and the call share a sample rate.
 - **DTMF**: Received digits that are not keypad entries (`A`-`D`) fire `on_dtmf_event` but produce no `InputDTMFFrame`.
 - **Debugging**: `sip_trace` and `native_log_level` on the connection (`SIP_TRACE` and `SIP_NATIVE_LOG_LEVEL` under the runner) show the signaling and the stack's view of it; the symptom table in the [runner guide](/api-reference/server/utilities/runner/guide#debugging-a-sip-bot) covers registration failures, one-way audio, and trunk calls that never arrive.
 - **Differences from DailyTransport**: `on_connected` carries no payload, so cross-transport handlers should accept `data=None`. Dial-out has no per-call `callerId`, `codecs`, or `videoSettings`; use the connection's `user`, `audio_codecs`, and `video_size`. Rooms, `on_app_message`, transcription, and recording events do not exist on this transport.
@@ -368,35 +429,36 @@ Three conditions apply. The call must already carry a video stream, dialed with 
 
 The names follow `DailyTransport`, so one bot can serve both transports. The differences:
 
-- **Only on `SIPTransport`**: `on_call_quality_stats`, the close-time media statistics of a call (duration, packets, loss, jitter, round-trip time). Daily has no equivalent.
+- **Only on `SIPTransport`**: `on_call_quality_stats`, the close-time media statistics of a call (duration, packets, loss, jitter, round-trip time), and `on_sip_info`, a SIP INFO request the far end sent. Daily has no equivalent.
 - **Only on `DailyTransport`**, never fired here: `on_joined`, `on_app_message`, `on_active_speaker_changed`, `on_network_connection_status_updated`, and the recording and transcription events (`on_recording_started`, `on_recording_stopped`, `on_recording_error`, `on_transcription_message`, `on_transcription_stopped`, `on_transcription_error`). A handler registered for one of them on a `SIPTransport` is never called, so a bot written for both transports keeps working.
 - **Same name, different payload or timing**: `on_connected` carries no data here (accept `data=None`); `on_participant_updated` reports hold, resume, and video renegotiation rather than Daily's participant property changes; `on_first_participant_joined` fires once per call, since each call is its own session.
 
-| Event                         | Arguments                        | Description                                                                    |
-| ----------------------------- | -------------------------------- | ------------------------------------------------------------------------------ |
-| `on_connected`                | `transport`                      | The connection is up.                                                          |
-| `on_left`                     | `transport`                      | The connection closed.                                                         |
-| `on_before_leave`             | `transport`                      | About to leave. Synchronous.                                                   |
-| `on_error`                    | `transport, error`               | A transport error occurred.                                                    |
-| `on_call_state_updated`       | `transport, state`               | The call state changed: `"ringing"`, `"established"`, or `"closed"`.           |
-| `on_dialin_ready`             | `transport, aor`                 | The account registered; `aor` is the registered address-of-record.             |
-| `on_dialin_connected`         | `transport, data`                | An inbound call was established.                                               |
-| `on_dialin_stopped`           | `transport, data`                | An inbound call ended. `data["reason"]` is `"transferred"` after a transfer.   |
-| `on_dialin_error`             | `transport, data`                | An inbound call could not be answered.                                         |
-| `on_dialin_warning`           | `transport, data`                | An audio warning on an inbound call.                                           |
-| `on_dialout_connected`        | `transport, data`                | An outbound call is ringing at the far end.                                    |
-| `on_dialout_answered`         | `transport, data`                | An outbound call was answered.                                                 |
-| `on_dialout_stopped`          | `transport, data`                | An outbound call ended, including one that closed before it connected.         |
-| `on_dialout_error`            | `transport, data`                | An outbound call failed.                                                       |
-| `on_dialout_warning`          | `transport, data`                | An audio warning on an outbound call.                                          |
-| `on_dtmf_event`               | `transport, data`                | A DTMF digit was received. `data["tone"]` is the digit.                        |
-| `on_first_participant_joined` | `transport, participant`         | The call was established; fires once per call, before `on_participant_joined`. |
-| `on_participant_joined`       | `transport, participant`         | A call was established.                                                        |
-| `on_client_connected`         | `transport, participant`         | A call was established; a `ClientConnectedFrame` is pushed downstream.         |
-| `on_participant_left`         | `transport, participant, reason` | A call ended; `reason` is `"leftCall"`.                                        |
-| `on_client_disconnected`      | `transport, participant`         | An established call ended.                                                     |
-| `on_participant_updated`      | `transport, participant`         | The peer put the call on hold or resumed it, or video was renegotiated.        |
-| `on_call_quality_stats`       | `transport, stats`               | Final call quality statistics, fired when a call closes.                       |
+| Event                         | Arguments                        | Description                                                                                |
+| ----------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------ |
+| `on_connected`                | `transport`                      | The connection is up.                                                                      |
+| `on_left`                     | `transport`                      | The connection closed.                                                                     |
+| `on_before_leave`             | `transport`                      | About to leave. Synchronous.                                                               |
+| `on_error`                    | `transport, error`               | A transport error occurred.                                                                |
+| `on_call_state_updated`       | `transport, state`               | The call state changed: `"ringing"`, `"established"`, or `"closed"`.                       |
+| `on_dialin_ready`             | `transport, aor`                 | The account registered; `aor` is the registered address-of-record.                         |
+| `on_dialin_connected`         | `transport, data`                | An inbound call was established.                                                           |
+| `on_dialin_stopped`           | `transport, data`                | An inbound call ended. `data["reason"]` is `"transferred"` after a transfer.               |
+| `on_dialin_error`             | `transport, data`                | An inbound call could not be answered.                                                     |
+| `on_dialin_warning`           | `transport, data`                | An audio warning on an inbound call.                                                       |
+| `on_dialout_connected`        | `transport, data`                | An outbound call is ringing at the far end.                                                |
+| `on_dialout_answered`         | `transport, data`                | An outbound call was answered.                                                             |
+| `on_dialout_stopped`          | `transport, data`                | An outbound call ended, including one that closed before it connected.                     |
+| `on_dialout_error`            | `transport, data`                | An outbound call failed.                                                                   |
+| `on_dialout_warning`          | `transport, data`                | An audio warning on an outbound call.                                                      |
+| `on_dtmf_event`               | `transport, data`                | A DTMF digit was received. `data["tone"]` is the digit.                                    |
+| `on_sip_info`                 | `transport, data`                | A SIP INFO request arrived. `data` has `sessionId`, `contentType`, and `body` (raw bytes). |
+| `on_first_participant_joined` | `transport, participant`         | The call was established; fires once per call, before `on_participant_joined`.             |
+| `on_participant_joined`       | `transport, participant`         | A call was established.                                                                    |
+| `on_client_connected`         | `transport, participant`         | A call was established; a `ClientConnectedFrame` is pushed downstream.                     |
+| `on_participant_left`         | `transport, participant, reason` | A call ended; `reason` is `"leftCall"`.                                                    |
+| `on_client_disconnected`      | `transport, participant`         | An established call ended.                                                                 |
+| `on_participant_updated`      | `transport, participant`         | The peer put the call on hold or resumed it, or video was renegotiated.                    |
+| `on_call_quality_stats`       | `transport, stats`               | Final call quality statistics, fired when a call closes.                                   |
 
 Dial event `data` dicts carry `sessionId` and `sipCallId`. Dial-in data adds `sipFrom`, `sipTo`, and `sipHeaders`; dial-out data adds `origin` and `destination`; error and warning data carries `errorMsg`.
 
@@ -421,6 +483,7 @@ async def on_dialout_stopped(transport, data):
 | `call_closed`      | `connection, data`                           | A call closed.                                                   |
 | `call_failed`      | `connection, data`                           | An outbound call failed.                                         |
 | `dtmf`             | `connection, digit_event, session_id`        | A DTMF digit was received.                                       |
+| `info`             | `connection, data`                           | A SIP INFO request was received; the payload of `on_sip_info`.   |
 | `remote_hold`      | `connection, data`                           | The peer put the call on hold or resumed it.                     |
 | `renegotiated`     | `connection, data`                           | Media was renegotiated mid-call (video added, removed, changed). |
 | `audio_warning`    | `connection, warning, direction, session_id` | An audio warning on a call.                                      |
