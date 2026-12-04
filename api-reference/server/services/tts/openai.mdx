@@ -1,12 +1,20 @@
 ---
 title: "OpenAI Text-to-Speech"
 sidebarTitle: "OpenAI"
-description: "OpenAITTSService provides TTS through OpenAI's speech API, supporting both traditional and GPT-4o family voice models."
+description: "OpenAIRealtimeTTSService and OpenAITTSService provide TTS through OpenAI's Realtime API and Speech API, with delivery instructions and speed."
 ---
 
 ## Overview
 
-`OpenAITTSService` provides high-quality text-to-speech synthesis using OpenAI's TTS API with multiple voice models including traditional TTS models and advanced GPT-based models. The service outputs 24kHz PCM audio with streaming capabilities for real-time applications.
+`OpenAIRealtimeTTSService` provides text-to-speech through OpenAI's Realtime API over a WebSocket connection. It reads each sentence aloud word for word and outputs 24kHz PCM audio, resampled to the pipeline's output rate.
+
+`OpenAITTSService` provides text-to-speech through OpenAI's Speech API over HTTP streaming.
+
+<Warning>
+  `OpenAITTSService` is deprecated. OpenAI shuts down the Speech API models
+  (`gpt-4o-mini-tts`, `tts-1` and `tts-1-hd`) on January 6, 2027, after which it
+  can no longer synthesize speech. Use `OpenAIRealtimeTTSService` instead.
+</Warning>
 
 <CardGroup cols={2}>
   <Card
@@ -62,6 +70,47 @@ Before using OpenAI TTS services, you need:
 - `OPENAI_API_KEY`: Your OpenAI API key for authentication
 
 ## Configuration
+
+### OpenAIRealtimeTTSService
+
+<ParamField path="api_key" type="str" required>
+  OpenAI API key for authentication.
+</ParamField>
+
+<ParamField
+  path="base_url"
+  type="str"
+  default="wss://api.openai.com/v1/realtime"
+>
+  WebSocket base URL for the Realtime API.
+</ParamField>
+
+<ParamField path="sample_rate" type="int" default="None">
+  Output audio sample rate in Hz. If `None`, uses the pipeline's output sample
+  rate.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="OpenAIRealtimeTTSService.Settings"
+  default="None"
+>
+  Runtime-configurable settings. See [Realtime Settings](#realtime-settings)
+  below.
+</ParamField>
+
+### Realtime Settings
+
+Runtime-configurable settings passed via the `settings` constructor argument using `OpenAIRealtimeTTSService.Settings(...)`. These can be updated mid-conversation with `TTSUpdateSettingsFrame`. Changing `model` reconnects. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
+
+| Parameter          | Type              | Default                   | Description                                                                                                                              |
+| ------------------ | ----------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`            | `str`             | `"gpt-realtime-2.1-mini"` | Realtime model identifier. _(Inherited from base settings.)_                                                                             |
+| `voice`            | `str`             | `"marin"`                 | Voice identifier. _(Inherited from base settings.)_                                                                                      |
+| `language`         | `Language \| str` | `None`                    | Language used to split text into sentences; not sent to OpenAI. _(Inherited from base settings.)_                                        |
+| `instructions`     | `str`             | `None`                    | How to deliver the speech (tone, pace, accent, emotion). The service keeps the model reading the text word for word.                     |
+| `speed`            | `float`           | `None`                    | Speech speed as a multiple of the voice's normal speed (0.25 to 1.5). `None` uses the normal speed.                                      |
+| `reasoning_effort` | `str`             | `"minimal"`               | Reasoning effort for reasoning-capable models (`gpt-realtime-2` and later). Not sent for other models. `None` uses the server's default. |
 
 ### OpenAITTSService
 
@@ -137,11 +186,11 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 ```python
 import os
 
-from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.services.openai.tts import OpenAIRealtimeTTSService
 
-tts = OpenAITTSService(
+tts = OpenAIRealtimeTTSService(
     api_key=os.getenv("OPENAI_API_KEY"),
-    settings=OpenAITTSService.Settings(
+    settings=OpenAIRealtimeTTSService.Settings(
         voice="nova",
     ),
 )
@@ -150,13 +199,12 @@ tts = OpenAITTSService(
 ### With Voice Customization
 
 ```python
-from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.services.openai.tts import OpenAIRealtimeTTSService
 
-tts = OpenAITTSService(
+tts = OpenAIRealtimeTTSService(
     api_key=os.getenv("OPENAI_API_KEY"),
-    settings=OpenAITTSService.Settings(
+    settings=OpenAIRealtimeTTSService.Settings(
         voice="coral",
-        model="gpt-4o-mini-tts",
         instructions="Speak in a warm, friendly tone with moderate pacing.",
         speed=1.1,
     ),
@@ -169,11 +217,11 @@ Voice settings can be changed mid-conversation using `TTSUpdateSettingsFrame`:
 
 ```python
 from pipecat.frames.frames import TTSUpdateSettingsFrame
-from pipecat.services.openai.tts import OpenAITTSSettings
+from pipecat.services.openai.tts import OpenAIRealtimeTTSSettings
 
 await worker.queue_frame(
     TTSUpdateSettingsFrame(
-        delta=OpenAITTSSettings(
+        delta=OpenAIRealtimeTTSSettings(
             instructions="Now speak more formally.",
             speed=0.9,
         )
@@ -183,5 +231,22 @@ await worker.queue_frame(
 
 ## Notes
 
+- **Sentence aggregation**: `OpenAIRealtimeTTSService` speaks each piece of text as its own response, so use `TextAggregationMode.SENTENCE`. Streaming tokens makes every token a separate utterance.
 - **Model selection**: The `gpt-4o-mini-tts` model supports the `instructions` parameter for controlling voice affect and tone, which traditional TTS models do not support.
-- **HTTP-based service**: OpenAI TTS uses HTTP streaming, so it does not have WebSocket connection events.
+- **HTTP-based service**: `OpenAITTSService` uses HTTP streaming, so it does not have WebSocket connection events.
+
+## Event Handlers
+
+`OpenAIRealtimeTTSService` supports the standard TTS connection events:
+
+| Event                 | Description                           |
+| --------------------- | ------------------------------------- |
+| `on_connected`        | Connected to the Realtime API         |
+| `on_disconnected`     | Disconnected from the Realtime API    |
+| `on_connection_error` | Connection to the Realtime API failed |
+
+```python
+@tts.event_handler("on_connected")
+async def on_connected(tts):
+    print("Connected to OpenAI Realtime")
+```
