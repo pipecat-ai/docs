@@ -18148,8 +18148,9 @@ Purchase and manage phone numbers for Daily's PSTN services to give your Pipecat
 Use Daily's [REST API](https://docs.daily.co/reference/rest-api/phone-numbers) to find, buy, list, and release phone numbers programmatically.
 
 <Tip>
-  You can also purchase phone numbers through the Pipecat Cloud Dashboard by
-  going to `Settings` > `Telephony` and following the UI.
+  You can also buy phone numbers on the Pipecat Cloud dashboard's **Phone
+  numbers** page, or with [`pipecat cloud telephony numbers
+  buy`](/api-reference/cli/cloud/telephony#numbers-buy).
 </Tip>
 
 ### Search for available phone numbers
@@ -18379,20 +18380,18 @@ https://your-ngrok-url.ngrok.io/daily-dialin-webhook
 </Card>
 
 ```shell Create pinless dial-in config
-curl --location 'https://api.daily.co/v1' \
+curl --request POST \
+--url https://api.daily.co/v1/domain-dialin-config \
 --header 'Content-Type: application/json' \
 --header 'Authorization: Bearer YOUR_DAILY_API_KEY' \
 --data '{
-    "properties": {
-        "pinless_dialin": [
-            {
-                "phone_number": "DAILY_PROVISIONED_NUMBER_HERE",
-                "room_creation_api": "https://your-ngrok-url.ngrok.io/daily-dialin-webhook"
-            }
-        ]
-    }
+    "type": "pinless_dialin",
+    "phone_number": "DAILY_PROVISIONED_NUMBER_HERE",
+    "room_creation_api": "https://your-ngrok-url.ngrok.io/daily-dialin-webhook"
 }'
 ```
+
+This creates a configuration only for a number that has none. If the number already has one, [update the configuration](https://docs.daily.co/reference/rest-api/dial-in/update-config) instead.
 
 <Warning>
   Ensure your `DAILY_API_KEY` has the phone number associated with it. This is
@@ -29922,6 +29921,12 @@ Ensure you have provided a valid public API key when starting an agent. [Learn m
 
 In order to deploy or start an agent on Pipecat Cloud, you must have valid billing credentials set up on the namespace or organization you have specified. You can set up these up via the [Pipecat Cloud dashboard](https://pipecat.daily.co/).
 
+### PCC-1007
+
+> Account suspended — contact support
+
+The organization is suspended (HTTP 403), so Pipecat Cloud refuses changes such as deploying or updating agents and buying phone numbers. [Contact support](mailto:help@daily.co).
+
 ### PCC_IMAGE_NOT_FOUND
 
 > The provided image address or tag could not be found.
@@ -30000,6 +30005,54 @@ how to inspect the status before deploying.
 A secret set can't be deleted while an agent uses it, as its secret set or its
 image pull secret set, including agents that are suspended or scaled to zero.
 See [Removing a secret](./secrets#removing-a-secret) for the ways to free it.
+
+### TELEPHONY-NUMBER-NOT-FOUND
+
+The organization hasn't bought this phone number (HTTP 404). Check the number and the organization with `pipecat cloud telephony numbers list`.
+
+### TELEPHONY-AGENT-NOT-FOUND
+
+The organization has no agent of this name (HTTP 404). Check the name with `pipecat cloud project list --all`.
+
+### TELEPHONY-NO-BINDING
+
+The phone number has no dial-in configuration, so there is nothing to unbind (HTTP 404).
+
+### TELEPHONY-CUSTOM-WEBHOOK
+
+The phone number sends its calls to a custom webhook URL, which the message names (HTTP 409). To replace it with an agent, bind again with `--force`. To remove it, unbind with `--force`. In the REST API, set `force` to `true`.
+
+### TELEPHONY-PIN-DIALIN
+
+The phone number is set up for PIN dial-in (HTTP 409), which binding and a plain unbind both refuse. Remove that configuration with `pipecat cloud telephony numbers unbind <number> --force`, or in the REST API with `DELETE` on the binding and `?force=true`. Bind the number afterwards if an agent should answer it.
+
+### TELEPHONY-RELEASE-TOO-SOON
+
+A phone number can't be released until 14 days after its purchase (HTTP 409). The message gives the date it can be released. Release it on or after that date.
+
+### TELEPHONY-NOT-CONFIGURED
+
+Binding phone numbers to agents isn't available on this Pipecat Cloud API (HTTP 503). [Contact support](mailto:help@daily.co).
+
+### TELEPHONY-NUMBER-UNAVAILABLE
+
+The phone number couldn't be bought, usually because it's no longer available (HTTP 409). Search again and pick another number.
+
+### TELEPHONY-SEARCH-UNAVAILABLE
+
+Searching for phone numbers is unavailable right now (HTTP 503). Try again later.
+
+### TELEPHONY-BINDING-CHANGED
+
+The phone number's dial-in configuration changed while the request ran (HTTP 409). Check it with `pipecat cloud telephony numbers list`, then try again.
+
+### TELEPHONY-PURCHASE-UNCONFIRMED
+
+The purchase wasn't confirmed, and it may have gone through (HTTP 502, or 429 with a `Retry-After` header). Check `pipecat cloud telephony numbers list` before you buy another number. Buying the same number again is safe: it won't be bought twice.
+
+### TELEPHONY-RATE-LIMITED
+
+The organization sent too many phone-number requests (HTTP 429). Wait the number of seconds in the `Retry-After` header, which the CLI's `--output json` error reports as `retryAfter`, then try again. See [Rate Limits](/api-reference/cli/cloud/telephony#rate-limits) for the limits and how to pace bulk changes.
 
 ## Enabling extra logs
 
@@ -31580,9 +31633,12 @@ Personal Access Tokens (PATs) let you authenticate with Pipecat Cloud without an
 | Shared automation scripts | PAT via `PIPECAT_TOKEN` env var      |
 
 <Note>
-  PATs are different from **API keys**. API keys authenticate REST API requests
-  to start agent sessions or manage resources. PATs authenticate _you_ (or a
-  service account) to the **CLI** — they are not intended for direct API calls.
+  PATs are different from **API keys**. API keys authenticate session starts and
+  the other routes in the [REST
+  reference](/api-reference/pipecat-cloud/rest-reference/overview). PATs
+  authenticate _you_ (or a service account) to the **CLI** and to organization
+  management REST routes, such as [binding phone
+  numbers](/pipecat-cloud/guides/telephony/daily-dial-in).
 </Note>
 
 ## Creating a PAT
@@ -34522,30 +34578,84 @@ When someone calls your Daily phone number, the call is placed on hold and trigg
 
 ### Option 1: Automatic Webhook (Recommended)
 
-Let Pipecat Cloud handle the webhook automatically.
+Bind your phone number to a deployed agent, and Pipecat Cloud handles the webhook: each call to the number starts a session with the agent.
 
 **Using the Dashboard:**
 
-1. Go to **Settings > Telephony** in Pipecat Cloud
-2. Select your phone number
-3. Choose your deployed agent
-4. Save
+1. In the sidebar, under **Configure**, open **Phone numbers**. If you don't have a number yet, use **Buy number**.
+2. On the number's row, select the pencil icon (**Edit configuration**).
+3. Under **Webhook endpoint**, choose your deployed agent.
+4. Select **Update**.
+
+**Using the CLI:**
+
+List your organization's numbers and what each one's calls reach:
+
+```shell
+pipecat cloud telephony numbers list
+```
+
+Bind a number to an agent:
+
+```shell
+pipecat cloud telephony numbers bind +15551234567 my-agent
+```
+
+A number bound to another agent moves to this one. A number bound to a custom webhook URL needs `--force`, and one with PIN dial-in must first be removed with `unbind --force`.
+
+To stop calls from reaching the agent, unbind the number. It stays in your organization:
+
+```shell
+pipecat cloud telephony numbers unbind +15551234567
+```
+
+Phone numbers are billed monthly to the organization. To get a new number, search by area code, then buy one of the results:
+
+```shell
+pipecat cloud telephony numbers search --area-code 415
+pipecat cloud telephony numbers buy +14155551234
+```
+
+See [`pipecat cloud telephony`](/api-reference/cli/cloud/telephony) for every option.
+
+<Note>
+  Deleting an agent doesn't remove its numbers' bindings. `pipecat cloud
+  telephony numbers list` shows such a number as bound to the agent, marked
+  `(agent missing)`. Bind it to another agent or unbind it.
+</Note>
 
 **Using the REST API:**
 
+Bind a number with a [personal access token](/pipecat-cloud/guides/personal-access-tokens). Write the number's `+` as `%2B` in the URL. `{organization_name}` is your organization name, the value in the **Organization ID** column of `pipecat cloud organizations list`:
+
 ```bash
-curl --location 'https://api.daily.co/v1' \
---header 'Authorization: Bearer YOUR_DAILY_API_KEY' \
---header 'Content-Type: application/json' \
---data '{
-    "properties": {
-        "pinless_dialin": [{
-            "phone_number": "YOUR_DAILY_NUMBER",
-            "room_creation_api": "https://api.pipecat.daily.co/v1/public/webhooks/{org_id}/{agent_name}/dialin"
-        }]
-    }
-}'
+curl --request PUT \
+  --url 'https://api.pipecat.daily.co/v1/organizations/{organization_name}/telephony/phone-numbers/%2B15551234567/binding' \
+  --header "Authorization: Bearer $PIPECAT_TOKEN" \
+  --header 'Content-Type: application/json' \
+  --data '{"agent": "my-agent"}'
 ```
+
+The body also takes `namePrefix` and `force`, which work like the CLI's `--name-prefix` and `--force`. The response's `result` is `created`, `updated`, or `unchanged`. To unbind, send `DELETE` to the same URL, adding `?force=true` to remove a custom webhook URL or PIN dial-in configuration.
+
+**Using Daily's REST API:**
+
+If you manage dial-in configurations with Daily's API, [create a pinless dial-in configuration](https://docs.daily.co/reference/rest-api/dial-in/create-config) whose `room_creation_api` is your agent's dial-in webhook. Use the Daily API key that holds the number: `pipecat cloud auth whoami` shows your organization's. This creates a configuration only for a number that has none. If the number already has one, use the CLI's `bind` or [update the configuration](https://docs.daily.co/reference/rest-api/dial-in/update-config) instead.
+
+```bash
+curl --request POST \
+  --url https://api.daily.co/v1/domain-dialin-config \
+  --header "Authorization: Bearer $DAILY_API_KEY" \
+  --header 'Content-Type: application/json' \
+  --data '{
+    "type": "pinless_dialin",
+    "phone_number": "+15551234567",
+    "name_prefix": "Support line",
+    "room_creation_api": "https://api.pipecat.daily.co/v1/public/webhooks/{organization_name}/{agent_name}/dialin"
+  }'
+```
+
+`{organization_name}` is the same organization name as in the previous example, and `{agent_name}` is your agent's name.
 
 ### Option 2: Custom Webhook Server
 
@@ -34580,6 +34690,8 @@ Host your own webhook server for custom logic (e.g., CRM integration, advanced r
 ```
 
 **Forward to Pipecat Cloud:**
+
+Start the agent with a `/start` request, as below. Don't relay Daily's request to the agent's `/dialin` webhook: that webhook serves numbers bound to the agent, as in Option 1.
 
 ```bash
 curl --request POST \
@@ -124040,6 +124152,7 @@ corresponding flag.
 | `secrets image-pull-secret`                    | `--skip`, plus the `credentials` argument |
 | `docker build-push`                            | `--yes`                                   |
 | `spend-limit set` / `clear`                    | `--yes`                                   |
+| `telephony numbers buy` / `release`            | `--force`                                 |
 | `organizations select`                         | `--organization`                          |
 | `organizations keys create`                    | `--name`                                  |
 | `organizations registry-keys mint`             | `--name`                                  |
@@ -127066,6 +127179,295 @@ To remove a reference, use [`delete`](#delete); the Secret in your cluster is un
 >
   Learn more about managing application secrets
 </Card>
+
+# pipecat cloud telephony
+Source: https://docs.pipecat.ai/api-reference/cli/cloud/telephony.md
+
+pipecat cloud telephony numbers lists, searches for, buys, and releases phone numbers, and binds each to the agent that answers its calls.
+
+The `telephony numbers` commands manage your organization's phone numbers: list them, bind each one to the agent that answers its calls, and search for, buy, and release numbers. For a walkthrough of receiving calls, see [Daily PSTN Dial-in on Pipecat Cloud](/pipecat-cloud/guides/telephony/daily-dial-in).
+
+A number reaches an agent through its **dial-in configuration**, which sends each call to the agent's dial-in webhook. A number without one stays in the organization, but its calls reach no agent.
+
+Phone numbers are written in E.164 format: a plus sign, the country code, and the number, with no spaces, such as `+15551234567`. A number in any other form exits 2. A refused request exits 1 and names an error code, listed in [Troubleshooting](/pipecat-cloud/fundamentals/error-codes). An organization without billing credentials gets [`PCC-1004`](/pipecat-cloud/fundamentals/error-codes#pcc-1004) from every command.
+
+## numbers list
+
+List the organization's phone numbers and what each one's calls reach.
+
+**Usage:**
+
+```shell
+pipecat cloud telephony numbers list [OPTIONS]
+```
+
+**Options:**
+
+<ParamField path="--organization / -o" type="string">
+  Organization to list numbers for. If not provided, uses the current
+  organization from your configuration.
+</ParamField>
+
+The table shows each number with its ID, its binding, and its dial-in configuration's name prefix. The **Binding** column is one of:
+
+| Binding                         | Meaning                                                                                                                                                              |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`                          | The number has no dial-in configuration.                                                                                                                             |
+| `agent: <name>`                 | Each call starts a session with the agent.                                                                                                                           |
+| `agent: <name> (agent missing)` | The configuration names an agent the organization no longer has. Deleting an agent leaves its numbers bound to it, so bind the number to another agent or unbind it. |
+| `webhook: <url>`                | Calls go to a custom webhook URL, such as your own webhook server.                                                                                                   |
+| `PIN dial-in`                   | The number is set up for PIN dial-in, where callers enter a PIN to join a room.                                                                                      |
+
+With `--output json`, the command prints `{"phoneNumbers": [...], "total": N}`. Each entry has the number's `id`, `number`, `createdAt`, an optional `name`, and `dialin`, which is `null` for a number with no dial-in configuration. `dialin.binding.kind` is `agent`, `webhook`, or `pin`. An `agent` binding also carries `agent` and `agentExists`, and a `webhook` binding carries `url`.
+
+## numbers bind
+
+Bind a phone number to an agent, so each call to the number starts a session with the agent.
+
+**Usage:**
+
+```shell
+pipecat cloud telephony numbers bind [ARGS] [OPTIONS]
+```
+
+**Arguments:**
+
+<ParamField path="number" type="string" required>
+  Phone number to bind, in E.164 format, such as `+15551234567`. The
+  organization must have bought it.
+</ParamField>
+
+<ParamField path="agent" type="string" required>
+  Name of the agent that answers the calls. The agent must exist in the
+  organization.
+</ParamField>
+
+**Options:**
+
+<ParamField path="--name-prefix" type="string">
+  Friendly name for the number's dial-in configuration, 1 to 255 characters. A
+  new binding defaults to the formatted number, such as `+1 415-555-0123` for a
+  North American number. A rebind keeps the current name unless you set this.
+</ParamField>
+
+<ParamField path="--force / -f" type="boolean" default="false">
+  Replace a custom webhook URL the number is bound to.
+</ParamField>
+
+<ParamField path="--organization / -o" type="string">
+  Organization that owns the number and the agent. If not provided, uses the
+  current organization from your configuration.
+</ParamField>
+
+```shell
+pipecat cloud telephony numbers bind +15551234567 my-agent
+```
+
+### Existing Dial-in Configurations
+
+What `bind` does depends on where the number's calls go now:
+
+| The number's calls go to          | `bind`                                                                                                                                                                           |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Nowhere: no dial-in configuration | Creates a dial-in configuration for the agent.                                                                                                                                   |
+| The same agent                    | Changes nothing, unless `--name-prefix` sets a new name.                                                                                                                         |
+| Another agent in the organization | Rebinds the number to the agent. No flag is needed.                                                                                                                              |
+| A custom webhook URL              | Refuses with [`TELEPHONY-CUSTOM-WEBHOOK`](/pipecat-cloud/fundamentals/error-codes#telephony-custom-webhook), naming the URL. `--force` replaces it.                              |
+| PIN dial-in                       | Refuses with [`TELEPHONY-PIN-DIALIN`](/pipecat-cloud/fundamentals/error-codes#telephony-pin-dialin). Remove the configuration with `numbers unbind <number> --force`, then bind. |
+
+A webhook URL counts as custom unless it is exactly the dial-in webhook Pipecat Cloud gives an agent in this organization, `https://api.pipecat.daily.co/v1/public/webhooks/<organization>/<agent>/dialin`, with no query string. A URL with that path on another host is custom too, so `bind` needs `--force` to replace it. A rebind changes where calls go, and the name prefix when `--name-prefix` is set. The configuration's other settings, such as hold music, are kept.
+
+With `--output json`, the command prints the number as `phoneNumber`, in the same shape as [`numbers list`](#numbers-list), and what happened as `result`: `created`, `updated`, or `unchanged`.
+
+## numbers unbind
+
+Remove a phone number's dial-in configuration, so its calls no longer reach an agent. The number stays in the organization.
+
+**Usage:**
+
+```shell
+pipecat cloud telephony numbers unbind [ARGS] [OPTIONS]
+```
+
+**Arguments:**
+
+<ParamField path="number" type="string" required>
+  Phone number to unbind, in E.164 format, such as `+15551234567`.
+</ParamField>
+
+**Options:**
+
+<ParamField path="--force / -f" type="boolean" default="false">
+  Also remove a custom webhook URL or PIN dial-in configuration.
+</ParamField>
+
+<ParamField path="--organization / -o" type="string">
+  Organization that owns the number. If not provided, uses the current
+  organization from your configuration.
+</ParamField>
+
+```shell
+pipecat cloud telephony numbers unbind +15551234567
+```
+
+A number bound to an agent is unbound without a flag, including one bound to an agent the organization no longer has. A [custom webhook URL](#existing-dial-in-configurations) or PIN dial-in configuration needs `--force`. A number with no dial-in configuration fails with [`TELEPHONY-NO-BINDING`](/pipecat-cloud/fundamentals/error-codes#telephony-no-binding). `unbind` doesn't ask for confirmation.
+
+With `--output json`, the command prints the number as `phoneNumber`, in the same shape as [`numbers list`](#numbers-list).
+
+## numbers search
+
+Search the phone numbers available to buy.
+
+**Usage:**
+
+```shell
+pipecat cloud telephony numbers search [OPTIONS]
+```
+
+**Options:**
+
+<ParamField path="--area-code" type="string">
+  Three-digit area code, such as `415`. Not with `--region`.
+</ParamField>
+
+<ParamField path="--region" type="string">
+  Two-letter state or province code, such as `CA`, in either case. Not with
+  `--area-code`.
+</ParamField>
+
+<ParamField path="--city" type="string">
+  City, such as `San Francisco`, up to 100 characters. Needs `--region`.
+</ParamField>
+
+<ParamField path="--contains" type="string">
+  3 to 7 digits the number contains. Needs `--area-code`.
+</ParamField>
+
+<ParamField path="--starts-with" type="string">
+  3 to 7 digits the number starts with. Needs `--area-code`.
+</ParamField>
+
+<ParamField path="--ends-with" type="string">
+  3 to 7 digits the number ends with. Needs `--area-code`.
+</ParamField>
+
+<ParamField path="--organization / -o" type="string">
+  Organization to search for. If not provided, uses the current organization
+  from your configuration.
+</ParamField>
+
+A search follows these rules. One that breaks them fails with a message naming the rule.
+
+- Search by exactly one of `--area-code` and `--region`.
+- `--city` narrows a `--region` search.
+- `--contains`, `--starts-with`, and `--ends-with` narrow an `--area-code` search, one at a time.
+
+```shell
+pipecat cloud telephony numbers search --area-code 415 --ends-with 1234
+pipecat cloud telephony numbers search --region CA --city "San Francisco"
+```
+
+The results list each number with its region. With `--output json`, the command prints `{"availablePhoneNumbers": [{"number": ..., "region": ...}]}`, where `region` can be `null`.
+
+## numbers buy
+
+Buy a phone number for the organization.
+
+**Usage:**
+
+```shell
+pipecat cloud telephony numbers buy [ARGS] [OPTIONS]
+```
+
+**Arguments:**
+
+<ParamField path="number" type="string" required>
+  Phone number to buy, in E.164 format, as [`numbers search`](#numbers-search)
+  lists it.
+</ParamField>
+
+**Options:**
+
+<ParamField path="--force / -f" type="boolean" default="false">
+  Buy without asking for confirmation.
+</ParamField>
+
+<ParamField path="--organization / -o" type="string">
+  Organization to buy the number for. If not provided, uses the current
+  organization from your configuration.
+</ParamField>
+
+```shell
+pipecat cloud telephony numbers buy +14155551234
+```
+
+Phone numbers are billed monthly to the organization, and a number can't be released for 14 days after it is bought. The command asks for confirmation first, and `--force` skips the question. With `--output json`, or without a terminal, the command can't ask, so it exits 2 unless you pass `--force`.
+
+Buying never buys the same number twice. When the organization already owns the number, the command says so, buys nothing, and exits 0. Purchases are rate-limited (see [Rate Limits](#rate-limits)).
+
+- A number someone else bought first fails with [`TELEPHONY-NUMBER-UNAVAILABLE`](/pipecat-cloud/fundamentals/error-codes#telephony-number-unavailable).
+- [`TELEPHONY-PURCHASE-UNCONFIRMED`](/pipecat-cloud/fundamentals/error-codes#telephony-purchase-unconfirmed), or no answer from Pipecat Cloud, means the purchase may have gone through. Check [`numbers list`](#numbers-list). Buying the same number again is safe.
+- A suspended organization gets [`PCC-1007`](/pipecat-cloud/fundamentals/error-codes#pcc-1007).
+
+With `--output json`, the command prints the number's `id` and `number`, plus `"alreadyOwned": true` when the organization already owned it.
+
+## numbers release
+
+Release one of the organization's phone numbers. Calls to it stop reaching your agents, and you may not be able to buy it back.
+
+**Usage:**
+
+```shell
+pipecat cloud telephony numbers release [ARGS] [OPTIONS]
+```
+
+**Arguments:**
+
+<ParamField path="number" type="string" required>
+  Phone number to release, in E.164 format, such as `+15551234567`.
+</ParamField>
+
+**Options:**
+
+<ParamField path="--force / -f" type="boolean" default="false">
+  Release without asking for confirmation.
+</ParamField>
+
+<ParamField path="--organization / -o" type="string">
+  Organization that owns the number. If not provided, uses the current
+  organization from your configuration.
+</ParamField>
+
+The command asks for confirmation first. `--force` skips the question. With `--output json`, or without a terminal, the command can't ask, so it exits 2 unless you pass `--force`.
+
+A number can't be released until 14 days after its purchase. Before then, the command fails with [`TELEPHONY-RELEASE-TOO-SOON`](/pipecat-cloud/fundamentals/error-codes#telephony-release-too-soon), and the message gives the date the number can be released. A release that gets no answer from Pipecat Cloud may still have gone through, so check [`numbers list`](#numbers-list) before you try again.
+
+With `--output json`, the command prints the released number's `id` and `number`.
+
+## Rate Limits
+
+Every `telephony numbers` command is rate-limited per organization, and an organization can buy up to 20 numbers an hour. A request over a limit fails with [`TELEPHONY-RATE-LIMITED`](/pipecat-cloud/fundamentals/error-codes#telephony-rate-limited), and the command says how many seconds to wait. With `--output json`, the error object carries that wait as `retryAfter`, in seconds. The CLI doesn't retry on its own.
+
+Binds, unbinds, and `numbers list` share a smaller limit, which leaves room for Pipecat Cloud to check incoming calls. Space out bulk changes, and wait `retryAfter` seconds when one is refused.
+
+## More Information
+
+<CardGroup cols={2}>
+  <Card
+    title="Daily PSTN dial-in"
+    icon="phone"
+    href="/pipecat-cloud/guides/telephony/daily-dial-in"
+  >
+    Receive calls on a bound number, and bind numbers with the REST API
+  </Card>
+  <Card
+    title="Troubleshooting"
+    icon="triangle-exclamation"
+    href="/pipecat-cloud/fundamentals/error-codes"
+  >
+    What each `TELEPHONY-` error code means and what to do
+  </Card>
+</CardGroup>
 
 # pipecat cloud spend-limit
 Source: https://docs.pipecat.ai/api-reference/cli/cloud/spend-limit.md
