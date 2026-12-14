@@ -96555,7 +96555,7 @@ is dropped and a fallback line is spoken instead.
 
 Blocked text never reaches the TTS, so it never enters the conversation history
 either. User interruptions, function calls, and lines your own code speaks
-(`TTSSpeakFrame`) pass through in order.
+(`TTSSpeakFrame`) keep their order.
 
 A `Guard` decides what is allowed, in up to three layers, stopping at the first
 one that is sure:
@@ -96623,14 +96623,23 @@ uv add "pipecat-guardrails[jev]"
   full reply, at the cost of latency.
 </ParamField>
 
+<ParamField path="llm_context" type="LLMContext | None" default="None">
+  The same `LLMContext` your context aggregators use, so the classifier and
+  judge see the recent user and assistant messages. `None` means they judge the
+  reply without the question it answers.
+</ParamField>
+
+<ParamField path="check_tts_speak" type="bool" default="False">
+  Whether to also check `TTSSpeakFrame`s, the lines your own code makes the bot
+  say. A blocked line is replaced by the guard's `fallback`. Turn it on if those
+  lines can contain text you didn't write, such as a tool result.
+</ParamField>
+
 <ParamField path="max_parallel_checks" type="int" default="5">
   With the `"sentence"` strategy, how many sentences are checked at once.
   Sentences are always released in order, so usually only the first sentence of
   a reply waits for a classifier or judge round trip.
 </ParamField>
-
-Events: `on_violation(processor, verdict)` when a rule or policy fires, and
-`on_check(processor, verdict)` for every check.
 
 ### Guard
 
@@ -96654,8 +96663,8 @@ Events: `on_violation(processor, verdict)` when a rule or policy fires, and
 </ParamField>
 
 <ParamField path="fallback" type="str | Callable" default="None">
-  What to say instead of blocked text, or a function of the verdict. `None`
-  says nothing.
+  What to say instead of blocked text, or a function of the verdict. `None` says
+  nothing.
 </ParamField>
 
 <ParamField path="mode" type="str" default="enforce">
@@ -96706,13 +96715,16 @@ pipeline = Pipeline([
 worker = PipelineWorker(pipeline, rtvi_observer_params=guarded_rtvi_observer_params())
 ```
 
-Add policies for what word lists miss, such as paraphrases:
+Add policies for what word lists miss, such as paraphrases, and pass the
+conversation so a reply like "Yes, that's fine." is judged by the question it
+answers:
 
 ```python
 import os
 
 from pipecat.classifiers.typesafe.jev.classifier import JevClassifier
 from pipecat_guardrails import Guard, Policy
+from pipecat_guardrails.pipecat import OutputGuardProcessor
 
 guard = Guard(
     rules=[...],
@@ -96725,11 +96737,44 @@ guard = Guard(
     classifier=JevClassifier(api_key=os.environ["TYPESAFE_API_KEY"]),
     fallback="That's a question for your doctor.",
 )
+
+# context is the LLMContext passed to your LLMContextAggregatorPair
+output_guard = OutputGuardProcessor(guard, llm_context=context)
+```
+
+## Notes
+
+- **Personal data**: Redacting rules such as `PII` run before the classifier and
+  judge, on the conversation as well as the reply, so the data they match is not
+  sent.
+- **Sharing a guard**: One `Guard` can serve several calls, so the processor
+  leaves its classifier and judge open when a pipeline ends. If you create a
+  guard per call, call `await guard.classifier.cleanup()` after it.
+- **Metrics**: With [performance metrics](/pipecat/fundamentals/metrics) enabled,
+  each check's processing time is reported, along with the classifier's and
+  judge's share.
+
+## Event Handlers
+
+| Event            | Description                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------- |
+| `on_check`       | Every check, including allowed ones.                                                                          |
+| `on_violation`   | A rule or policy fired. Also fires in shadow mode.                                                            |
+| `on_check_error` | A rule, the classifier, or the judge failed or timed out, even if the text was allowed. See `verdict.errors`. |
+
+Every handler receives the processor and the verdict:
+
+```python
+from loguru import logger
+
+@output_guard.event_handler("on_check_error")
+async def on_check_error(processor, verdict):
+    logger.warning(f"Guard check failed: {verdict.errors}")
 ```
 
 ## Compatibility
 
-Tested with Pipecat v1.16.0. Check the [source
+Tested with Pipecat v1.18.0. Check the [source
 repository](https://github.com/Apoorv012/pipecat-guardrails) for the latest
 tested version and changelog.
 
