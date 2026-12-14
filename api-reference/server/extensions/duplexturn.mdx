@@ -1,0 +1,188 @@
+---
+title: "DuplexTurn"
+description: "Local 14-language CPU ONNX turn-taking and echo-proof barge-in extension for Pipecat (~10 ms on CPU, zero PyTorch, Apache-2.0)"
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="rittim"
+  maintainerUrl="https://github.com/rittim"
+  repo="https://github.com/rittim/DuplexTurn"
+/>
+
+## Overview
+
+`DuplexTurnNanoTurnAnalyzer` is a local, CPU-only turn analyzer backed by
+[DuplexTurn-Nano](https://duplexturn.ai) (22.9M parameters, 21.0 MB INT8 ONNX
+for end-of-turn and 23.8 MB INT8 ONNX for 2-channel echo-proof barge-in +
+256-class VAP). It subclasses Pipecat's `BaseSmartTurn` (the same base class as
+`LocalSmartTurnAnalyzerV3`) and runs in ~10.3 ms on 4 CPU threads with zero
+PyTorch dependency.
+
+It supports 14 languages (`ar`, `de`, `en`, `es`, `fr`, `hi`, `id`, `it`, `ja`,
+`ko`, `nl`, `pt`, `tr`, `zh`) from raw 16 kHz audio alone. For full-duplex
+streaming with 2-channel speakerphone echo rejection and backchannel filtering,
+the package also includes `DuplexTurnPipecatProcessor` (supporting CPU `Nano` as
+well as GPU `Small` 0.6B and `Large` 1.7B).
+
+<Note>
+  Smart Turn v3.2 runs ~1.5x faster on CPU (6.7 ms vs 10.3 ms at 4 threads) and
+  covers 23 languages. DuplexTurn-Nano trades a few milliseconds of CPU latency
+  for lower premature cut-off rates across its 14 supported languages plus
+  optional 2-channel echo-proof barge-in.
+</Note>
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/rittim/DuplexTurn"
+  >
+    Source code, Pipecat example bot, benchmarks, and model card
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/duplexturn/"
+  >
+    Install `duplexturn` from PyPI (Apache-2.0)
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add "duplexturn[hub]"
+```
+
+For offline use with locally downloaded ONNX files (requiring only `numpy` and
+`onnxruntime`):
+
+```bash
+uv add duplexturn
+```
+
+## Prerequisites
+
+- **Pipecat 1.18.0 or later** (tested with `pipecat-ai` 1.18.0)
+- **16 kHz or higher input audio**: 8 kHz telephony audio is out of domain;
+  non-16 kHz audio (such as 24 kHz or 48 kHz) is resampled automatically via
+  `pipecat_resampler`
+- **No API key or GPU required** for `DuplexTurn-Nano`: INT8 ONNX weights are
+  downloaded on first use from
+  [neilonix88/DuplexTurn](https://huggingface.co/neilonix88/DuplexTurn) when
+  passing the Hugging Face repo ID
+
+All weights, ONNX exports, and Python code are released under the **Apache-2.0**
+license (see `THIRD_PARTY_NOTICES.md` in the repository for upstream Whisper
+Base MIT and dataset attributions).
+
+## Usage
+
+### Drop-in Turn Analyzer (`DuplexTurnNanoTurnAnalyzer`)
+
+Swap out `LocalSmartTurnAnalyzerV3` in one line:
+
+```python
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+from duplexturn.plugins.pipecat_nano import DuplexTurnNanoTurnAnalyzer
+
+turn_analyzer = DuplexTurnNanoTurnAnalyzer(
+    "neilonix88/DuplexTurn",
+    cpu_count=4,
+    threshold=0.35,
+)
+
+context = LLMContext([{"role": "system", "content": "You are a helpful assistant."}])
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+    context,
+    user_params=LLMUserAggregatorParams(
+        vad_analyzer=SileroVADAnalyzer(),
+        user_turn_strategies=UserTurnStrategies(
+            stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=turn_analyzer)]
+        ),
+    ),
+)
+```
+
+### Full-Duplex Streaming Processor (`DuplexTurnPipecatProcessor`)
+
+For continuous 80 ms streaming with 2-channel echo-proof barge-in and
+backchannel rejection:
+
+```python
+from duplexturn.plugins.pipecat_plugin import DuplexTurnPipecatProcessor
+
+processor = DuplexTurnPipecatProcessor(
+    "neilonix88/DuplexTurn",
+    nano=True,
+    interrupt_thr=0.75,
+    bargein_confirm_ticks=3,
+    require_int_gt_bc=True,
+)
+```
+
+See the full runnable bot example in
+[`examples/pipecat_bot.py`](https://github.com/rittim/DuplexTurn/blob/main/examples/pipecat_bot.py).
+
+## Configuration
+
+Constructor parameters for `DuplexTurnNanoTurnAnalyzer`:
+
+<ParamField path="model_path" type="str" required>
+  Hugging Face repo ID (`"neilonix88/DuplexTurn"`), local ONNX directory, or
+  path to `duplexturn_nano_eou_int8.onnx`.
+</ParamField>
+
+<ParamField path="quantized" type="bool" default="True">
+  Use INT8 ONNX (`21.0 MB` EoU / `23.8 MB` Duplex). Set to `False` for FP32
+  ONNX.
+</ParamField>
+
+<ParamField path="cpu_count" type="int" default="4">
+  Number of ONNX Runtime intra-op CPU threads.
+</ParamField>
+
+<ParamField path="threshold" type="float" default="0.35">
+  `P(COMPLETE)` threshold for marking a turn complete. The default `0.35` is
+  dev-calibrated to match Smart Turn's fast-answer responsiveness with fewer
+  mid-turn cut-offs; raise toward `0.50` for fewer cut-offs.
+</ParamField>
+
+<ParamField path="load_duplex" type="bool" default="True">
+  Also load the 2-channel duplex ONNX graph so `predict_bargein(user_audio_16k,
+  agent_audio_16k)` is available on the same instance.
+</ParamField>
+
+<ParamField path="subdir" type="str" default='"weights/duplexturn-nano/onnx"'>
+  Subdirectory inside a Hugging Face repository where the ONNX graphs live.
+</ParamField>
+
+<ParamField path="revision" type="str" default="None">
+  Optional pinned Hugging Face commit or tag.
+</ParamField>
+
+<ParamField
+  path="params"
+  type="SmartTurnParams"
+  default="SmartTurnParams(max_duration_secs=6.0)"
+>
+  Standard Pipecat `SmartTurnParams` (`stop_secs`, `pre_speech_ms`,
+  `max_duration_secs`).
+</ParamField>
+
+## Compatibility
+
+Last tested with Pipecat v1.18.0 (`scripts/test_pipecat_nano_live.py`, zero
+PyTorch installed).
