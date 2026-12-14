@@ -1,0 +1,209 @@
+---
+title: "Amazon Connect A2A Serializer"
+sidebarTitle: "Amazon Connect"
+description: "ConnectA2ASerializer runs a Pipecat pipeline as an external AI agent for Amazon Connect over the agent-to-agent (A2A) WebSocket protocol, on voice and chat contacts."
+---
+
+## Overview
+
+`ConnectA2ASerializer` runs a Pipecat pipeline as an external AI agent that Amazon Connect hands a contact to, using Connect's agent-to-agent (A2A) protocol over a secure WebSocket. It handles voice contacts with audio streaming, chat contacts, and requests that Connect's own AI agent delegates to your agent.
+
+<CardGroup cols={2}>
+  <Card
+    title="Amazon Connect Serializer API Reference"
+    icon="code"
+    href="https://reference-server.pipecat.ai/en/latest/api/pipecat.serializers.amazon_connect.html"
+  >
+    Pipecat's API methods for Amazon Connect A2A integration
+  </Card>
+  <Card
+    title="Amazon Connect A2A Documentation"
+    icon="book"
+    href="https://docs.aws.amazon.com/connect/latest/devguide/a2a-developer-guide.html"
+  >
+    Official Amazon Connect A2A developer guide
+  </Card>
+</CardGroup>
+
+## Installation
+
+The `ConnectA2ASerializer` does not require any additional dependencies beyond the core Pipecat library:
+
+```bash
+uv add "pipecat-ai"
+```
+
+## Prerequisites
+
+### Amazon Connect Setup
+
+Before using `ConnectA2ASerializer`, you need:
+
+1. **Amazon Connect Instance**: An instance with an external AI agent configured. See [Connect an external agent](https://docs.aws.amazon.com/connect/latest/adminguide/a2a-external-server.html).
+2. **WebSocket Endpoint**: A publicly reachable secure WebSocket endpoint (for example, FastAPI) that Connect opens a connection to.
+3. **API Key**: The bearer token Connect sends on the WebSocket upgrade. Reject the upgrade unless it matches your key, and echo the `A2A-Extensions` header (the `EXTENSION_URI` constant) in the accept response.
+
+## Configuration
+
+```python
+from pipecat.serializers.amazon_connect import ConnectA2ASerializer
+```
+
+<ParamField path="params" type="InputParams" default="None">
+  Configuration parameters for tracing and audio. See
+  [InputParams](#inputparams) below.
+</ParamField>
+
+### InputParams
+
+| Parameter               | Type          | Default           | Description                                                                                                                                                   |
+| ----------------------- | ------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent_name`            | `str`         | `"pipecat-agent"` | Agent name reported in tracing spans.                                                                                                                         |
+| `model`                 | `str \| None` | `None`            | Model name reported in tracing spans. When `None`, no model is reported.                                                                                      |
+| `preferred_output_rate` | `int \| None` | `None`            | Sample rate (`8000`, `16000`, or `24000` Hz) to counter-propose for the audio sent to Connect. When `None`, the serializer accepts the rate Connect proposes. |
+| `max_audio_chunk_bytes` | `int`         | `8000`            | Largest audio payload per WebSocket frame. Audio is not fragmented, so each chunk must fit one frame. Must be a positive even number of bytes.                |
+
+The serializer also accepts the audio sample rate fields of `FrameSerializer.InputParams`, but it sets them from the rates negotiated in `INIT_SESSION` and resamples to and from the pipeline's rates. Connect supports 8, 16, and 24 kHz linear PCM, 16-bit mono.
+
+### Properties
+
+Read these after `INIT_SESSION` arrives:
+
+| Property                 | Type           | Description                                                                                                                                                    |
+| ------------------------ | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `is_audio_session`       | `bool`         | `True` when Connect negotiated audio streaming (voice), `False` for chat.                                                                                      |
+| `is_ready`               | `bool`         | Whether Connect reported the customer channel live.                                                                                                            |
+| `interaction_mode`       | `str`          | `"HANDOFF"` when the agent talks to the customer, `"DELEGATE"` when it works for Connect's own AI agent.                                                       |
+| `is_delegated`           | `bool`         | `True` in `"DELEGATE"` mode. The customer never reaches the agent: each request is one text message, and the reply is the result returned to the orchestrator. |
+| `context_id`             | `str \| None`  | The A2A session ID.                                                                                                                                            |
+| `instance_arn`           | `str \| None`  | ARN of the Connect instance.                                                                                                                                   |
+| `contact_arn`            | `str \| None`  | ARN of the Connect contact.                                                                                                                                    |
+| `contact_context`        | `dict \| None` | Customer address, system address, and channel, when Connect shares them.                                                                                       |
+| `history`                | `list[dict]`   | Prior conversation turns sent in `INIT_SESSION`, oldest first, as A2A messages.                                                                                |
+| `supported_finish_types` | `list[str]`    | The finish types the orchestrator can route on.                                                                                                                |
+
+## Usage
+
+### Basic Setup
+
+Feed the serializer the first WebSocket frame (`INIT_SESSION`), send its reply, then build a voice or chat pipeline:
+
+```python
+from pipecat.serializers.amazon_connect import ConnectA2ASerializer
+from pipecat.transports.websocket.fastapi import (
+    FastAPIWebsocketParams,
+    FastAPIWebsocketTransport,
+)
+
+serializer = ConnectA2ASerializer(
+    params=ConnectA2ASerializer.InputParams(agent_name="support-agent")
+)
+frames = await serializer.deserialize(await websocket.receive_text())
+await websocket.send_text(serializer.take_raw_reply(frames))
+
+transport = FastAPIWebsocketTransport(
+    websocket=websocket,
+    params=FastAPIWebsocketParams(
+        audio_in_enabled=serializer.is_audio_session,
+        audio_out_enabled=serializer.is_audio_session,
+        audio_out_auto_silence=False,
+        serializer=serializer,
+    ),
+)
+```
+
+The serializer follows each response from the frames the transport writes, so the pipeline needs no extra processor. Connect's traces record the customer's words from the `LLMContextUserTurnFrame` that the user aggregator broadcasts.
+
+### Starting the Conversation
+
+The serializer drops output until Connect sends `CHANNEL_STATE: READY`. Start the conversation, such as a greeting, from `on_ready`:
+
+```python
+@serializer.event_handler("on_ready")
+async def on_ready(serializer):
+    await worker.queue_frames([TTSSpeakFrame("Hi, how can I help?")])
+```
+
+### Chat Messages
+
+On chat contacts, Connect opens a new connection for each customer message and re-sends the conversation in `history`. A customer message arrives as an `InputTransportMessageFrame` whose message has `type` equal to `TEXT_INPUT_MESSAGE_TYPE` (`"connect_a2a_text"`), plus `text` and `silence` fields. Handle it in the pipeline or from the `on_text` event.
+
+### Ending the Conversation
+
+Push a frame built by `finish_message()` or `error_message()` downstream to the transport output:
+
+```python
+from pipecat.serializers.amazon_connect import error_message, finish_message
+
+await worker.queue_frame(finish_message("ESCALATE", reason="Customer asked for a person"))
+await worker.queue_frame(error_message(code=424, reason="Order system unavailable"))
+```
+
+`finish_message(finish_type="COMPLETE", reason="")` hands the conversation back to the orchestrating Connect AI agent. `finish_type` must be one of `supported_finish_types`, typically `COMPLETE` or `ESCALATE`, otherwise it is dropped with a warning. It is also dropped in `"DELEGATE"` mode. `reason` is what the orchestrator uses to continue the contact.
+
+`error_message(code=500, reason="", category="INTERNAL_ERROR")` fails the current task. The contact returns to the error branch of the contact flow. `code` is an HTTP-style code (`408` timeout, `424` dependency failure, `400` bad request, `500` internal), and `category` is `DEPENDENCY_FAILURE`, `INTERNAL_ERROR`, `TIMEOUT`, or `BAD_REQUEST`.
+
+After either frame the serializer sends nothing else on the session.
+
+## Frames
+
+**Sent to the serializer:**
+
+| Frame                                                              | Fields    | Effect                                                                                                                           |
+| ------------------------------------------------------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `OutputAudioRawFrame`                                              | `audio`   | Voice: sends the audio to Connect, opening a response task on the first frame.                                                   |
+| `LLMTextFrame`                                                     | `text`    | Chat: sends the text to Connect as a text artifact.                                                                              |
+| `TTSStoppedFrame`                                                  |           | Voice: closes the response.                                                                                                      |
+| `LLMFullResponseEndFrame`                                          |           | Chat: closes the response, unless tool calls are pending, in which case the LLM's follow-up answer belongs to the same response. |
+| `InterruptionFrame`                                                |           | Voice: tells Connect to flush the audio it has buffered and closes the open response.                                            |
+| `OutputTransportMessageFrame`, `OutputTransportMessageUrgentFrame` | `message` | Frames from `finish_message()` and `error_message()` end the conversation. Other messages are dropped.                           |
+
+**Pushed by the serializer:**
+
+| Frame                        | Fields                 | Meaning                                                                |
+| ---------------------------- | ---------------------- | ---------------------------------------------------------------------- |
+| `InputAudioRawFrame`         | `audio`, `sample_rate` | Caller audio on a voice contact.                                       |
+| `InputDTMFFrame`             | `button`               | One frame per key of a keypad entry.                                   |
+| `InputTransportMessageFrame` | `message`              | A chat customer message, with `type` set to `TEXT_INPUT_MESSAGE_TYPE`. |
+
+## Methods
+
+### take_raw_reply()
+
+```python
+@staticmethod
+def take_raw_reply(frames: list[Frame]) -> str | None
+```
+
+Returns the JSON text of the protocol reply in the frames `deserialize()` returned, or `None` if there is none. Send it on the socket directly when your application feeds the first frame itself, as in [Basic Setup](#basic-setup).
+
+### set_trace_context()
+
+```python
+def set_trace_context(traceparent: str | None) -> None
+```
+
+Sets the W3C `traceparent` header Connect sent on the WebSocket upgrade, so the agent's tracing spans join Connect's trace. With `None`, trace IDs are generated locally.
+
+## Notes
+
+- **Tracing**: Every response is an A2A task made of an artifact, a tracing span, and a terminal status. The span reports `agent_name`, `model`, the customer's words, the agent's reply, and a child span for each tool call.
+- **Voice transport settings**: Set `audio_out_auto_silence=False` on the transport, since its silence filler would open response tasks that never close. Connect requires cumulative audio to be delivered at or ahead of realtime, so send audio faster than the transport's realtime pacing, for example at twice realtime. TTS services that timestamp their words write them at playback time, so the faster the audio is sent, the more of the end of a response's words are left out of its trace.
+- **Closing the socket**: Close the socket with code `1012` when restarting the server, so Connect reconnects a voice session once. Never close it mid-session to end a conversation; use `finish_message()` or `error_message()`.
+- **Reconnects**: A reconnect sends `INIT_SESSION` again, followed by a new `CHANNEL_STATE: READY`. In `"DELEGATE"` mode Connect sends no `READY`, and the serializer treats the session as ready.
+
+## Event Handlers
+
+| Event             | Description                                                                                                                                                                      |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `on_init_session` | Connect sent `INIT_SESSION`. Receives the serializer and the payload as a dict.                                                                                                  |
+| `on_ready`        | The customer channel is live and the agent may start speaking. Receives the serializer.                                                                                          |
+| `on_text`         | The customer sent a chat message. Receives the serializer, the text, and `silence`, which is `True` when the customer said nothing and the text is Connect's empty-input marker. |
+| `on_interruption` | Connect reported a barge-in or keypress. Receives the serializer and the interruption as a dict.                                                                                 |
+| `on_error`        | Connect sent an informational error. Receives the serializer and the error data.                                                                                                 |
+
+```python
+@serializer.event_handler("on_text")
+async def on_text(serializer, text, silence):
+    logger.info(f"Customer said {text!r} (silence={silence})")
+```
