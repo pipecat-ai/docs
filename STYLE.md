@@ -223,6 +223,27 @@ topic: when the behavior changes, rewrite the note that covers it rather than
 adding one beside it. Leave out how the service works inside (handshake
 messages, timeouts, watchdogs) unless the reader acts on it.
 
+## Vendor Pages
+
+Evaluation and observability vendors overlap, so place each one by what the
+page documents:
+
+- **Analytics & Monitoring** (`api-reference/server/services/analytics/`): the
+  Pipecat-side integration, such as a package, an observer, or an OTLP exporter
+  setup.
+- **Evals third-party platforms** (`pipecat/evals/platforms/`): a platform whose
+  product is evaluation, simulation, or scoring.
+
+A vendor gets one page. It gets a second only when each page has something
+different to say, as Arize does (the platform, and the `OpenInference`
+instrumentor). Don't repeat setup samples across the two.
+
+A vendor on an Evals page whose Pipecat-side integration is tracing or an
+observer also gets a row in the Analytics & Monitoring table on
+[Supported Services](/api-reference/server/services/supported-services),
+linking to its Evals page. Vendors that connect only through their own API,
+with nothing to install in Pipecat, stay on the Evals page alone.
+
 ## Changing Existing Pages
 
 Size the edit to the change:
