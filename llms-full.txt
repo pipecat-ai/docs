@@ -19409,14 +19409,15 @@ Daily's trunk guide has the same recipe in [Verify the signature](https://docs.d
 
 Answer with a 2xx status, in any body, before you do the slow work, and start the bot in a background task. A redirect counts as a failure. Daily allows about 12 seconds from the INVITE for the whole exchange, shared with its own call setup. Daily makes up to 3 attempts inside that budget and does not retry an attempt that times out. When every attempt fails, Daily rejects the call with `480 Notification Failed`.
 
-This handler follows that order. `bot` is your bot's entry point:
+This single-worker example uses FastAPI's background tasks to start `bot` after sending the response. Use the `verify_signature` function above in the same module:
 
 ```python
 import asyncio
 import json
 import os
+from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from pipecat.runner.types import RunnerArguments
 
 from bot import bot
@@ -19424,11 +19425,19 @@ from bot import bot
 app = FastAPI()
 SECRET = os.environ["SIP_TRUNK_HMAC"]
 NEXT_SECRET = os.getenv("SIP_TRUNK_NEXT_HMAC", "")
-sessions: set[asyncio.Task] = set()
+seen_branches: set[tuple[str, str, str]] = set()
+
+
+async def start_bot_once(data: dict, branch: tuple[str, str, str]):
+    if branch in seen_branches:
+        return
+    seen_branches.add(branch)
+    asyncio.get_running_loop().call_later(60, seen_branches.discard, branch)
+    await bot(RunnerArguments(body=data, session_id=str(uuid4())))
 
 
 @app.post("/daily-sip-trunk-webhook")
-async def webhook(request: Request):
+async def webhook(request: Request, background_tasks: BackgroundTasks):
     raw = await request.body()
     timestamp = request.headers.get("x-siptrunk-timestamp", "")
     signature = request.headers.get("x-siptrunk-signature", "")
@@ -19438,18 +19447,26 @@ async def webhook(request: Request):
     ):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
     data = json.loads(raw)
-    if data.get("event") == "sip_trunk.test":
+    event = data.get("event")
+    if event == "sip_trunk.test":
         return {"status": "OK"}
+    if event != "sip_trunk.incoming":
+        raise HTTPException(status_code=400, detail="Unexpected webhook event")
+
     call_id = data["call"]["sipCallIdHeader"]
-    task = asyncio.create_task(bot(RunnerArguments(body=data, session_id=call_id)))
-    sessions.add(task)  # keep a reference so the task is not garbage-collected
-    task.add_done_callback(sessions.discard)
+    if "sip_client" in data:
+        branch = (call_id, "sip_client", data["sip_client"]["username"])
+    else:
+        branch = (call_id, "room", data["room"]["name"])
+    background_tasks.add_task(start_bot_once, data, branch)
     return {"status": "OK"}
 ```
 
 ### Make the Handler Idempotent
 
-Daily can deliver the same notification more than once, so a handler must tolerate repeats. Daily also marks a carrier failover with `call.duplicate: true`: a second notification for the same `call.sipCallIdHeader` with a different `room`. Answer it with 2xx and serve it, because either branch can be the one that carries the caller. Join each notified room: one receives the caller, and the other stays empty and cleans up. A handler that keeps state keys it on `(call.sipCallIdHeader, room.name)`, never on `call.sipCallIdHeader` alone. The handler above keeps none. Across several workers, a retry can reach a different worker than the first delivery, so keep any such state in a store they share.
+Daily can deliver the same notification more than once. Return 2xx for every delivery and start one bot per branch. A room branch is identified by `(call.sipCallIdHeader, room.name)`. A carrier failover can reuse the Call-ID with a different room and set `call.duplicate: true`. Start a bot in each room with its own session ID. One room receives the caller, and the other stays empty until the bot's timeout.
+
+The example claims each branch before starting the bot and retains the claim for 60 seconds, covering Daily's retry window even when a bot exits quickly. The in-memory claim works within one worker. For multiple workers, use a shared store with an atomic claim and an expiry that covers the retry window.
 
 For the notification's duplicate fields, see Daily's [duplicate notifications](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#duplicate-notifications-carrier-failover) section.
 
@@ -19527,7 +19544,7 @@ The notification carries the per-call account in `sip_client` in place of `room`
 }
 ```
 
-A handler that keeps state keys it on `(call.sipCallIdHeader, sip_client.username)`, because a `call.duplicate: true` notification carries its own account.
+The webhook example identifies a SIP client branch by `(call.sipCallIdHeader, sip_client.username)`. A `call.duplicate: true` notification with a different account starts its own bot, and a retry for the same account receives 2xx without starting another bot.
 
 ### Start the SIPTransport Bot
 
