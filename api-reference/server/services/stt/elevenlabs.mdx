@@ -9,7 +9,7 @@ description: "Speech recognition with ElevenLabsRealtimeSTTService (live WebSock
 ElevenLabs provides two STT service implementations:
 
 - **`ElevenLabsSTTService`** (HTTP) -- File-based transcription using ElevenLabs' Speech-to-Text API with segmented audio processing. Uploads audio files and receives transcription results directly.
-- **`ElevenLabsRealtimeSTTService`** (WebSocket) -- Real-time streaming transcription with ultra-low latency, supporting both partial (interim) and committed (final) transcripts with manual or VAD-based commit strategies.
+- **`ElevenLabsRealtimeSTTService`** (WebSocket) -- Real-time streaming transcription with ultra-low latency, supporting both partial (interim) and committed (final) transcripts with manual, VAD-based, or turn-prediction commit strategies.
 
 <CardGroup cols={2}>
   <Card
@@ -204,7 +204,10 @@ async with aiohttp.ClientSession() as session:
 >
   How to segment speech. `CommitStrategy.MANUAL` uses Pipecat's VAD to control
   when transcript segments are committed. `CommitStrategy.VAD` uses ElevenLabs'
-  built-in VAD for segment boundaries.
+  silence detection for segment boundaries. `CommitStrategy.TURN_PREDICTION`
+  adds model-predicted commits to ElevenLabs' silence detection; use it with
+  `model="scribe_v3_live"` in `settings`. Pipecat's user turn and interruption
+  strategies continue to run independently.
 </ParamField>
 
 <ParamField path="include_timestamps" type="bool" default="False">
@@ -242,18 +245,19 @@ async with aiohttp.ClientSession() as session:
 
 Runtime-configurable settings passed via the `settings` constructor argument using `ElevenLabsRealtimeSTTService.Settings(...)`. These can be updated mid-conversation with `STTUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter                    | Type                | Default                | Description                                                                             |
-| ---------------------------- | ------------------- | ---------------------- | --------------------------------------------------------------------------------------- |
-| `model`                      | `str`               | `"scribe_v2_realtime"` | Model ID for transcription. _(Inherited from base STT settings.)_                       |
-| `language`                   | `Language \| str`   | `None`                 | Language for speech recognition. _(Inherited from base STT settings.)_                  |
-| `keyterms`                   | `list[str] \| None` | `None`                 | List of key terms or phrases to bias transcription towards.                             |
-| `no_verbatim`                | `bool \| None`      | `None`                 | Whether to drop filler words, false starts and non-speech sounds from the transcript.   |
-| `vad_silence_threshold_secs` | `float \| None`     | `None`                 | Seconds of silence before VAD commits (0.192-3.0). Only used with VAD commit strategy.  |
-| `vad_threshold`              | `float \| None`     | `None`                 | VAD sensitivity (0.1-0.9, lower is more sensitive). Only used with VAD commit strategy. |
-| `min_speech_duration_ms`     | `int \| None`       | `None`                 | Minimum speech duration for VAD (50-2000ms). Only used with VAD commit strategy.        |
-| `min_silence_duration_ms`    | `int \| None`       | `None`                 | Minimum silence duration for VAD (50-2000ms). Only used with VAD commit strategy.       |
-| `secondary_languages`        | `list[str] \| None` | `None`                 | ISO-639-1 or ISO-639-3 language codes to consider in addition to `language`.            |
-| `filter_background_audio`    | `bool \| None`      | `None`                 | Whether ElevenLabs filters out background audio before transcription.                   |
+| Parameter                    | Type                | Default                | Description                                                                                                                                                                     |
+| ---------------------------- | ------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                      | `str`               | `"scribe_v2_realtime"` | Model ID for transcription. _(Inherited from base STT settings.)_                                                                                                               |
+| `language`                   | `Language \| str`   | `None`                 | Language for speech recognition. _(Inherited from base STT settings.)_                                                                                                          |
+| `keyterms`                   | `list[str] \| None` | `None`                 | List of key terms or phrases to bias transcription towards.                                                                                                                     |
+| `no_verbatim`                | `bool \| None`      | `None`                 | Whether to drop filler words, false starts and non-speech sounds from the transcript.                                                                                           |
+| `vad_silence_threshold_secs` | `float \| None`     | `None`                 | Seconds of silence before the server commits (0.192-3.0). Used with `CommitStrategy.VAD` and `CommitStrategy.TURN_PREDICTION`; with turn prediction it is the silence fallback. |
+| `end_of_turn_threshold`      | `float \| None`     | `None`                 | End-of-turn confidence required to commit (0.7-0.95). Only used with `CommitStrategy.TURN_PREDICTION`. `None` uses the ElevenLabs default of 0.9.                               |
+| `vad_threshold`              | `float \| None`     | `None`                 | VAD sensitivity (0.1-0.9, lower is more sensitive). Used with `CommitStrategy.VAD` and `CommitStrategy.TURN_PREDICTION`.                                                        |
+| `min_speech_duration_ms`     | `int \| None`       | `None`                 | Minimum speech duration for VAD (50-2000ms). Used with `CommitStrategy.VAD` and `CommitStrategy.TURN_PREDICTION`.                                                               |
+| `min_silence_duration_ms`    | `int \| None`       | `None`                 | Minimum silence duration for VAD (50-2000ms). Used with `CommitStrategy.VAD` and `CommitStrategy.TURN_PREDICTION`.                                                              |
+| `secondary_languages`        | `list[str] \| None` | `None`                 | ISO-639-1 or ISO-639-3 language codes to consider in addition to `language`.                                                                                                    |
+| `filter_background_audio`    | `bool \| None`      | `None`                 | Whether ElevenLabs filters out background audio before transcription.                                                                                                           |
 
 ### Usage
 
@@ -282,7 +286,7 @@ stt = ElevenLabsRealtimeSTTService(
 
 ### Notes
 
-- **Commit strategies**: Defaults to `manual` commit strategy, where Pipecat's VAD controls when transcription segments are committed. Set `commit_strategy=CommitStrategy.VAD` to let ElevenLabs handle segment boundaries. When using `MANUAL` commit strategy, transcription frames are marked as finalized (`TranscriptionFrame.finalized=True`).
+- **Commit strategies**: Defaults to `manual` commit strategy, where Pipecat's VAD controls when transcription segments are committed. Set `commit_strategy=CommitStrategy.VAD` to let ElevenLabs handle segment boundaries, or `CommitStrategy.TURN_PREDICTION` to also commit on predicted end of turn. When using `MANUAL` commit strategy, transcription frames are marked as finalized (`TranscriptionFrame.finalized=True`).
 - **Keepalive**: Sends silent audio chunks as keepalive to prevent idle disconnections (keepalive interval: 5s, timeout: 10s).
 - **Auto-reconnect**: If the WebSocket connection drops, the service reconnects automatically, retrying up to three times. Audio that arrives while it is disconnected is dropped.
 - **Multilingual support**: ElevenLabs Scribe supports 99+ languages. The Realtime service defaults to automatic language detection (`language=None`). To restrict transcription to a specific language, set `language` in settings.
