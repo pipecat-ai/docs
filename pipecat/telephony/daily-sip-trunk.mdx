@@ -33,15 +33,20 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
     "trunk_name": "examplecorpsupport",
     "room_template": {"sip": {"display_name": "Support Bot"}},
     "trunk_config": {"allowed_ips": ["203.0.113.0/24"]},
-    "notification": {"webhook_url": "https://agent.example.com/daily-sip-trunk-webhook"}
+    "notification": {
+      "webhook_url": "https://agent.example.com/daily-sip-trunk-webhook",
+      "hmac": "<your base64-encoded secret>"
+    }
   }'
 ```
 
 `room_template` holds the properties of each room Daily creates for a call, such as recording and the `sip` block. Daily's [trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#create-a-trunk) describes it.
 
-The response carries `sip_uri`, the address your carrier sends calls to, and `config.notification.hmac`, the secret that signs every notification. Omit `hmac` on create and Daily generates one. Set `hmac` to `null` on update to rotate it.
+Generate a base64-encoded secret, for example with `openssl rand -base64 32`. Set it as `SIP_TRUNK_HMAC` on the webhook server before starting it, and give Daily the same value in `notification.hmac`. The create response includes that value as `config.notification.hmac` and the carrier address as `sip_uri`.
 
-Daily sends a signed `sip_trunk.test` request to `webhook_url` when you create or update a trunk, once and with an 8 second deadline. The create or update fails with 400 unless your endpoint answers 2xx. A Daily-generated secret does not exist until the create call returns, so a handler that does not hold it yet accepts `sip_trunk.test` and verifies every other event.
+Daily sends a signed `sip_trunk.test` request to `webhook_url` on create and on updates that touch `notification`. The one-shot probe has an 8-second deadline, and the API returns 400 unless your endpoint answers 2xx. Daily can also generate a secret when you omit `hmac` on create or set it to `null` on update. In that case the probe arrives before you receive the secret. Use an explicit secret so the handler can verify the probe before acknowledging it.
+
+To rotate a live trunk's secret, generate a replacement and deploy the handler with the current `SIP_TRUNK_HMAC` and the replacement in `SIP_TRUNK_NEXT_HMAC` on every worker. Update the trunk's `notification.hmac` to the replacement. Daily signs the update probe with that key, and the handler accepts notifications signed with either key during the rollout. After the update succeeds and in-flight deliveries finish, deploy again with the replacement in `SIP_TRUNK_HMAC` and remove `SIP_TRUNK_NEXT_HMAC`.
 
 ### Inbound Security
 
@@ -105,7 +110,7 @@ def verify_signature(timestamp: str, signature: str, raw_body: bytes, secret_b64
     if not timestamp or not signature or not secret_b64:
         return False
     try:
-        key = base64.b64decode(secret_b64)
+        key = base64.b64decode(secret_b64, validate=True)
     except ValueError:
         return False
     digest = hmac.new(key, f"{timestamp}.".encode() + raw_body, hashlib.sha256).digest()
@@ -131,24 +136,24 @@ from pipecat.runner.types import RunnerArguments
 from bot import bot
 
 app = FastAPI()
-SECRET = os.getenv("SIP_TRUNK_HMAC", "")
+SECRET = os.environ["SIP_TRUNK_HMAC"]
+NEXT_SECRET = os.getenv("SIP_TRUNK_NEXT_HMAC", "")
 sessions: set[asyncio.Task] = set()
 
 
 @app.post("/daily-sip-trunk-webhook")
 async def webhook(request: Request):
-    raw = await request.body()  # read before any JSON parsing
+    raw = await request.body()
+    timestamp = request.headers.get("x-siptrunk-timestamp", "")
+    signature = request.headers.get("x-siptrunk-signature", "")
+    if not any(
+        verify_signature(timestamp, signature, raw, secret)
+        for secret in (SECRET, NEXT_SECRET)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
     data = json.loads(raw)
     if data.get("event") == "sip_trunk.test":
         return {"status": "OK"}
-    headers = request.headers
-    if not verify_signature(
-        headers.get("x-siptrunk-timestamp", ""),
-        headers.get("x-siptrunk-signature", ""),
-        raw,
-        SECRET,
-    ):
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
     call_id = data["call"]["sipCallIdHeader"]
     task = asyncio.create_task(bot(RunnerArguments(body=data, session_id=call_id)))
     sessions.add(task)  # keep a reference so the task is not garbage-collected
@@ -201,7 +206,10 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
     "trunk_type": "sip_client",
     "trunk_config": {"allowed_ips": ["203.0.113.0/24"]},
     "sip_client_template": {"transport": "tls"},
-    "notification": {"webhook_url": "https://agent.example.com/daily-sip-trunk-webhook"}
+    "notification": {
+      "webhook_url": "https://agent.example.com/daily-sip-trunk-webhook",
+      "hmac": "<your base64-encoded secret>"
+    }
   }'
 ```
 
