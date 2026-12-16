@@ -56,12 +56,13 @@ from pipecat.serializers.amazon_connect import ConnectA2ASerializer
 
 ### InputParams
 
-| Parameter               | Type          | Default           | Description                                                                                                                                                   |
-| ----------------------- | ------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent_name`            | `str`         | `"pipecat-agent"` | Agent name reported in tracing spans.                                                                                                                         |
-| `model`                 | `str \| None` | `None`            | Model name reported in tracing spans. When `None`, no model is reported.                                                                                      |
-| `preferred_output_rate` | `int \| None` | `None`            | Sample rate (`8000`, `16000`, or `24000` Hz) to counter-propose for the audio sent to Connect. When `None`, the serializer accepts the rate Connect proposes. |
-| `max_audio_chunk_bytes` | `int`         | `8000`            | Largest audio payload per WebSocket frame. Audio is not fragmented, so each chunk must fit one frame. Must be a positive even number of bytes.                |
+| Parameter               | Type          | Default                                                                 | Description                                                                                                                                                   |
+| ----------------------- | ------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent_name`            | `str`         | `"pipecat-agent"`                                                       | Agent name reported in tracing spans.                                                                                                                         |
+| `model`                 | `str \| None` | `None`                                                                  | Model name reported in tracing spans. When `None`, no model is reported.                                                                                      |
+| `preferred_output_rate` | `int \| None` | `None`                                                                  | Sample rate (`8000`, `16000`, or `24000` Hz) to counter-propose for the audio sent to Connect. When `None`, the serializer accepts the rate Connect proposes. |
+| `silence_message`       | `str`         | `"(The customer has been silent. Check whether they are still there.)"` | User message added when Connect reports extended silence on chat, so the agent can re-prompt the customer.                                                    |
+| `max_audio_chunk_bytes` | `int`         | `8000`                                                                  | Largest audio payload per WebSocket frame. Audio is not fragmented, so each chunk must fit one frame. Must be a positive even number of bytes.                |
 
 The serializer also accepts the audio sample rate fields of `FrameSerializer.InputParams`, but it sets them from the rates negotiated in `INIT_SESSION` and resamples to and from the pipeline's rates. Connect supports 8, 16, and 24 kHz linear PCM, 16-bit mono.
 
@@ -83,6 +84,10 @@ Read these after `INIT_SESSION` arrives:
 | `supported_finish_types` | `list[str]`    | The finish types the orchestrator can route on.                                                                                                                |
 
 ## Usage
+
+### With the Development Runner
+
+Run `python bot.py -t amazon_connect` with `AMAZON_CONNECT_A2A_API_KEY` set to the bearer token Connect sends. The runner rejects connections whose token doesn't match, echoes the `A2A-Extensions` header, answers `INIT_SESSION`, and configures the serializer and voice transport settings, so `create_transport()` returns a ready transport. See the [runner guide](/api-reference/server/utilities/runner/guide).
 
 ### Basic Setup
 
@@ -107,6 +112,8 @@ transport = FastAPIWebsocketTransport(
         audio_in_enabled=serializer.is_audio_session,
         audio_out_enabled=serializer.is_audio_session,
         audio_out_auto_silence=False,
+        audio_out_end_silence_secs=0,
+        audio_out_skip_pacing=True,
         serializer=serializer,
     ),
 )
@@ -126,7 +133,7 @@ async def on_ready(serializer):
 
 ### Chat Messages
 
-On chat contacts, Connect opens a new connection for each customer message and re-sends the conversation in `history`. A customer message arrives as an `InputTransportMessageFrame` whose message has `type` equal to `TEXT_INPUT_MESSAGE_TYPE` (`"connect_a2a_text"`), plus `text` and `silence` fields. Handle it in the pipeline or from the `on_text` event.
+On chat contacts, Connect opens a new connection for each customer message and re-sends the conversation in `history`. A customer message arrives as an `LLMMessagesAppendFrame` that adds a `user` message and runs the LLM. When Connect reports extended silence, the message is `silence_message` instead of the customer's text. You can also react from the `on_text` event.
 
 ### Ending the Conversation
 
@@ -160,11 +167,11 @@ After either frame the serializer sends nothing else on the session.
 
 **Pushed by the serializer:**
 
-| Frame                        | Fields                 | Meaning                                                                |
-| ---------------------------- | ---------------------- | ---------------------------------------------------------------------- |
-| `InputAudioRawFrame`         | `audio`, `sample_rate` | Caller audio on a voice contact.                                       |
-| `InputDTMFFrame`             | `button`               | One frame per key of a keypad entry.                                   |
-| `InputTransportMessageFrame` | `message`              | A chat customer message, with `type` set to `TEXT_INPUT_MESSAGE_TYPE`. |
+| Frame                    | Fields                 | Meaning                                                                 |
+| ------------------------ | ---------------------- | ----------------------------------------------------------------------- |
+| `InputAudioRawFrame`     | `audio`, `sample_rate` | Caller audio on a voice contact.                                        |
+| `InputDTMFFrame`         | `button`               | One frame per key of a keypad entry.                                    |
+| `LLMMessagesAppendFrame` | `messages`             | A chat customer message, added as a `user` message with `run_llm=True`. |
 
 ## Methods
 
@@ -188,7 +195,7 @@ Sets the W3C `traceparent` header Connect sent on the WebSocket upgrade, so the 
 ## Notes
 
 - **Tracing**: Every response is an A2A task made of an artifact, a tracing span, and a terminal status. The span reports `agent_name`, `model`, the customer's words, the agent's reply, and a child span for each tool call.
-- **Voice transport settings**: Set `audio_out_auto_silence=False` on the transport, since its silence filler would open response tasks that never close. Connect requires cumulative audio to be delivered at or ahead of realtime, so send audio faster than the transport's realtime pacing, for example at twice realtime. TTS services that timestamp their words write them at playback time, so the faster the audio is sent, the more of the end of a response's words are left out of its trace.
+- **Voice transport settings**: Set `audio_out_auto_silence=False` on the transport, since its silence filler would open response tasks that never close. Connect requires cumulative audio to be delivered at or ahead of realtime, so set `audio_out_skip_pacing=True` on `FastAPIWebsocketParams` to send audio as soon as it is produced. TTS services that timestamp their words write them at playback time, so the faster the audio is sent, the more of the end of a response's words are left out of its trace.
 - **Closing the socket**: Close the socket with code `1012` when restarting the server, so Connect reconnects a voice session once. Never close it mid-session to end a conversation; use `finish_message()` or `error_message()`.
 - **Reconnects**: A reconnect sends `INIT_SESSION` again, followed by a new `CHANNEL_STATE: READY`. In `"DELEGATE"` mode Connect sends no `READY`, and the serializer treats the session as ready.
 

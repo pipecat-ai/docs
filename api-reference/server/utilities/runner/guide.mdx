@@ -21,7 +21,7 @@ A bot runner typically creates transport sessions (like Daily WebRTC rooms), gen
 
 ## How the Development Runner Works
 
-The development runner operates as a FastAPI web server that automatically discovers and executes your bot code. By default it starts a **single server that supports all transports simultaneously** — WebRTC, Daily, LiveKit, SIP, telephony (Twilio, Telnyx, Plivo, Exotel), and plain WebSocket. Clients choose which transport they want per-request by sending a `"transport"` field in the `POST /start` body; you no longer restart the server to switch transports.
+The development runner operates as a FastAPI web server that automatically discovers and executes your bot code. By default it starts a **single server that supports all transports simultaneously** — WebRTC, Daily, LiveKit, SIP, telephony (Twilio, Telnyx, Plivo, Exotel, Amazon Connect), and plain WebSocket. Clients choose which transport they want per-request by sending a `"transport"` field in the `POST /start` body; you no longer restart the server to switch transports.
 
 - **WebRTC connections**: It serves a built-in web interface where users can connect directly as well as an endpoint to create new WebRTC sessions
 - **Daily integration**: It provides endpoints that create new rooms and tokens and redirect users to join them
@@ -344,7 +344,7 @@ python bot.py -t livekit
 - `LIVEKIT_API_SECRET`: LiveKit API secret (required)
 - `LIVEKIT_ROOM_NAME`: Room name to use (optional, defaults to `pipecat-{random}`)
 
-### Telephony (`"transport": "twilio" | "telnyx" | "plivo" | "exotel"`)
+### Telephony (`"transport": "twilio" | "telnyx" | "plivo" | "exotel" | "amazon_connect"`)
 
 Phone call integration through telephony providers. Requires a public webhook endpoint and provider credentials.
 
@@ -365,6 +365,7 @@ The provider-specific XML webhook (`POST /`) is only registered when you select 
 - Telnyx: `TELNYX_API_KEY`
 - Plivo: `PLIVO_AUTH_ID`, `PLIVO_AUTH_TOKEN`
 - Exotel: None required (no hang-up functionality available)
+- Amazon Connect: `AMAZON_CONNECT_A2A_API_KEY`, the bearer token Connect sends when it opens the WebSocket (required; connections are rejected without it)
 
 Environment variables are optional, but when provided will attempt to hang up the call when the session ends.
 
@@ -515,7 +516,7 @@ Options:
   --port INTEGER             Server port (default: 7860)
   -t, --transport            Restrict to a single transport and set it as the default
                              for /start: daily, livekit, webrtc, twilio, telnyx, plivo,
-                             exotel, websocket, moq, sip.
+                             exotel, amazon_connect, websocket, moq, sip.
                              Omit to support all transports simultaneously (default).
   -x, --proxy TEXT           Public proxy hostname for telephony webhooks (required for telephony)
   --allowed-origins [ORIGIN] Allowed origins for HTTP and WebSocket connections,
@@ -552,14 +553,14 @@ Options:
 - `webrtc`: Local WebRTC with browser interface
 - `daily`: Daily.co integration with room management
 - `livekit`: LiveKit integration with room management
-- `twilio`, `telnyx`, `plivo`, `exotel`: Telephony provider integration
+- `twilio`, `telnyx`, `plivo`, `exotel`, `amazon_connect`: Telephony provider integration
 - `websocket`: Plain WebSocket server
 - `sip`: [SIP](/api-reference/server/services/transport/sip) calling, registering a SIP account
 - `moq`: [Media over QUIC](/api-reference/server/services/transport/moq), serving its own socket or dialing a relay
 
 **`--host`**: Address the server listens on. Use `0.0.0.0` to accept connections from other devices on your network, such as a phone scanning the [QR code](#connecting-from-a-phone) the runner prints.
 
-**`--proxy` / `-x`**: Required for most telephony transports (Twilio, Telnyx, Plivo). This should be a publicly accessible hostname (like `yourbot.ngrok.io`) that can receive webhooks from telephony providers. The runner automatically strips protocol prefixes (http://, https://) if provided. Not required for Exotel, which uses direct WebSocket connections.
+**`--proxy` / `-x`**: Required for most telephony transports (Twilio, Telnyx, Plivo). This should be a publicly accessible hostname (like `yourbot.ngrok.io`) that can receive webhooks from telephony providers. The runner automatically strips protocol prefixes (http://, https://) if provided. Not required for Exotel or Amazon Connect, which use direct WebSocket connections.
 
 **`--direct` / `-d`**: Bypasses the web server and runs your bot immediately: it joins a Daily room, or with `-t sip` registers the SIP account. Useful for quick testing but not recommended for production use.
 
@@ -661,11 +662,11 @@ async def bot(runner_args):
 The utility automatically:
 
 - Detects the telephony provider from WebSocket messages
-- Configures the appropriate serializer (Twilio, Telnyx, Plivo, or Exotel)
+- Configures the appropriate serializer (Twilio, Telnyx, Plivo, Exotel, or Amazon Connect)
 - Sets up authentication using environment variables
 - Handles WebRTC, Daily, and plain WebSocket transport creation
 
-`transport_params` is optional. Without it, `create_transport()` gives every transport its own params class with audio input and output enabled, and the plain `"websocket"` transport also gets the `ProtobufFrameSerializer` its client speaks. When you pass a dict, each transport your bot accepts needs a key in it (`"telnyx"`, `"plivo"`, `"exotel"`, `"livekit"`, `"moq"`, and so on); `create_transport()` raises `ValueError` for a transport without one.
+`transport_params` is optional. Without it, `create_transport()` gives every transport its own params class with audio input and output enabled, and the plain `"websocket"` transport also gets the `ProtobufFrameSerializer` its client speaks. When you pass a dict, each transport your bot accepts needs a key in it (`"telnyx"`, `"plivo"`, `"exotel"`, `"amazon_connect"`, `"livekit"`, `"moq"`, and so on); `create_transport()` raises `ValueError` for a transport without one.
 
 ```python
 transport = await create_transport(runner_args)
@@ -756,7 +757,7 @@ Returns a `sessionId`, plus an `iceConfig` when the runner was started with `--i
 
 **Request Format (telephony or plain WebSocket):**
 
-For `"transport": "twilio" | "telnyx" | "plivo" | "exotel"` or `"transport": "websocket"`, `/start` returns the WebSocket URL the client should connect to:
+For `"transport": "twilio" | "telnyx" | "plivo" | "exotel" | "amazon_connect"` or `"transport": "websocket"`, `/start` returns the WebSocket URL the client should connect to:
 
 ```json
 {
@@ -800,6 +801,7 @@ The bot registers the account immediately and the response is `{"sessionId": "..
     "telnyx",
     "plivo",
     "exotel",
+    "amazon_connect",
     "websocket"
   ]
 }
@@ -970,22 +972,23 @@ This automatic logging applies to all runner endpoints and helps identify issues
 
 All transports are available from `python bot.py`; the `-t` form below restricts the server to one. Access columns assume the default `localhost:7860`.
 
-| Transport     | Command                                     | Access                                         | Environment Variables                                                 |
-| ------------- | ------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------- |
-| All (default) | `python bot.py`                             | http://localhost:7860/client                   | Per transport (see below)                                             |
-| WebRTC        | `python bot.py -t webrtc`                   | http://localhost:7860/client                   | None                                                                  |
-| Daily         | `python bot.py -t daily`                    | `GET /daily`, `POST /start`                    | `DAILY_API_KEY`, `DAILY_ROOM_URL` (Optional)                          |
-| Daily Direct  | `python bot.py -d`                          | Direct connection                              | `DAILY_API_KEY`, `DAILY_ROOM_URL` (Optional)                          |
-| Daily Dial-In | `python bot.py`                             | Phone calls via Daily PSTN                     | `DAILY_API_KEY` (Required)                                            |
-| LiveKit       | `python bot.py -t livekit`                  | `POST /start`                                  | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` (All required) |
-| SIP           | `python bot.py -t sip`                      | `POST /start`, `POST /daily-sip-trunk-webhook` | `SIP_USER`, `SIP_PASS`, `SIP_DOMAIN`, or `DAILY_API_KEY`              |
-| SIP Direct    | `python bot.py -t sip -d`                   | Direct registration                            | `SIP_USER`, `SIP_PASS`, `SIP_DOMAIN`, or `DAILY_API_KEY`              |
-| Twilio        | `python bot.py -t twilio -x proxy.ngrok.io` | Phone calls                                    | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`                             |
-| Telnyx        | `python bot.py -t telnyx -x proxy.ngrok.io` | Phone calls                                    | `TELNYX_API_KEY`                                                      |
-| Plivo         | `python bot.py -t plivo -x proxy.ngrok.io`  | Phone calls                                    | `PLIVO_AUTH_ID`, `PLIVO_AUTH_TOKEN`                                   |
-| Exotel        | `python bot.py -t exotel`                   | Phone calls                                    | None                                                                  |
-| WebSocket     | `python bot.py`                             | `ws://localhost:7860/ws-client`                | None                                                                  |
-| ESP32 WebRTC  | `python bot.py --esp32 --host <ESP32_IP>`   | ESP32 WebRTC connection                        | None                                                                  |
+| Transport      | Command                                     | Access                                         | Environment Variables                                                 |
+| -------------- | ------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------- |
+| All (default)  | `python bot.py`                             | http://localhost:7860/client                   | Per transport (see below)                                             |
+| WebRTC         | `python bot.py -t webrtc`                   | http://localhost:7860/client                   | None                                                                  |
+| Daily          | `python bot.py -t daily`                    | `GET /daily`, `POST /start`                    | `DAILY_API_KEY`, `DAILY_ROOM_URL` (Optional)                          |
+| Daily Direct   | `python bot.py -d`                          | Direct connection                              | `DAILY_API_KEY`, `DAILY_ROOM_URL` (Optional)                          |
+| Daily Dial-In  | `python bot.py`                             | Phone calls via Daily PSTN                     | `DAILY_API_KEY` (Required)                                            |
+| LiveKit        | `python bot.py -t livekit`                  | `POST /start`                                  | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` (All required) |
+| SIP            | `python bot.py -t sip`                      | `POST /start`, `POST /daily-sip-trunk-webhook` | `SIP_USER`, `SIP_PASS`, `SIP_DOMAIN`, or `DAILY_API_KEY`              |
+| SIP Direct     | `python bot.py -t sip -d`                   | Direct registration                            | `SIP_USER`, `SIP_PASS`, `SIP_DOMAIN`, or `DAILY_API_KEY`              |
+| Twilio         | `python bot.py -t twilio -x proxy.ngrok.io` | Phone calls                                    | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`                             |
+| Telnyx         | `python bot.py -t telnyx -x proxy.ngrok.io` | Phone calls                                    | `TELNYX_API_KEY`                                                      |
+| Plivo          | `python bot.py -t plivo -x proxy.ngrok.io`  | Phone calls                                    | `PLIVO_AUTH_ID`, `PLIVO_AUTH_TOKEN`                                   |
+| Exotel         | `python bot.py -t exotel`                   | Phone calls                                    | None                                                                  |
+| Amazon Connect | `python bot.py -t amazon_connect`           | Phone and chat contacts                        | `AMAZON_CONNECT_A2A_API_KEY` (Required)                               |
+| WebSocket      | `python bot.py`                             | `ws://localhost:7860/ws-client`                | None                                                                  |
+| ESP32 WebRTC   | `python bot.py --esp32 --host <ESP32_IP>`   | ESP32 WebRTC connection                        | None                                                                  |
 
 ## Examples
 
