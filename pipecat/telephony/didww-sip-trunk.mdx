@@ -1,0 +1,157 @@
+---
+title: "DIDWW SIP Trunk"
+description: "Answer and place phone calls on DIDWW numbers with SIPTransport: inbound and outbound SIP trunks, firewall rules, and concurrent calls."
+---
+
+[DIDWW](https://www.didww.com) is a SIP carrier. It sends calls for your phone numbers to the bot over SIP and takes the bot's outbound calls the same way. The bot is the SIP endpoint, through [`SIPTransport`](/api-reference/server/services/transport/sip), so there is no webhook server and no WebSocket media stream.
+
+<CardGroup cols={2}>
+  <Card
+    title="DIDWW Dial-in Example"
+    icon="phone-arrow-down-left"
+    href="https://github.com/pipecat-ai/pipecat-examples/tree/main/didww-chatbot/inbound"
+  >
+    A bot that answers several calls at once on a DIDWW number
+  </Card>
+  <Card
+    title="DIDWW Dial-out Example"
+    icon="phone-arrow-up-right"
+    href="https://github.com/pipecat-ai/pipecat-examples/tree/main/didww-chatbot/outbound"
+  >
+    A bot that calls a phone number through a DIDWW outbound trunk
+  </Card>
+</CardGroup>
+
+## Prerequisites
+
+- A DIDWW account. Dial-in needs a phone number with [capacity](https://doc.didww.com/phone-numbers/capacity/index.html), since a number without it cannot carry calls. Dial-out needs [outbound trunks](https://doc.didww.com/voice/outbound-trunks/index.html) approved for your account.
+- A host with a public IP address on its own network interface, running the bot as a long-lived process. DIDWW sends SIP and audio straight to that address, so a bot on Pipecat Cloud or behind NAT cannot use this setup.
+- The `sip` extra:
+
+```bash
+uv add "pipecat-ai[sip]"
+```
+
+The samples on this page read the host's address from `PUBLIC_IP`.
+
+## Dial-in
+
+### Create the Inbound Trunk
+
+In the DIDWW User Panel, [create a SIP trunk](https://doc.didww.com/voice/inbound-trunks/sip-trunks/how-to-guides/create-sip-trunk.html) under **Voice > Inbound Trunks** with these settings:
+
+| Setting            | Value                       |
+| ------------------ | --------------------------- |
+| Type               | Static Endpoint             |
+| User Part of R-URI | `{DID}`                     |
+| Host               | The bot's public IP address |
+| Port               | `5060`                      |
+| Transport          | UDP                         |
+| Codecs             | PCMU and PCMA first         |
+| SRTP Mode          | Disabled                    |
+
+Then [assign the trunk](https://doc.didww.com/phone-numbers/my-numbers/how-to-guides/assign-voice-trunk.html) to your number. DIDWW replaces `{DID}` with the number that was called, so a call to +44 20 7946 0123 arrives as `sip:442079460123@<your IP>:5060`.
+
+### Open the Firewall
+
+Allow UDP from DIDWW's [signaling addresses and RTP subnets](https://doc.didww.com/voice/inbound-trunks/sip-trunks/sip-connectivity-reference.html#firewall-and-sbc-allowlist) to port 5060 and to the bot's RTP ports, and block everyone else. The bot answers any call that reaches it, so the firewall decides who can start a conversation.
+
+The bot takes RTP ports from 1024 to 49152. To open a smaller range, pass one to [`SIPConnection`](/api-reference/server/services/transport/sip#sipconnection), with at least two ports for each call: `extra_config=("rtp_ports 10000-10100",)`.
+
+### Listen for Calls
+
+Set `reg_interval=0` and a fixed `sip_port`, so the bot waits for DIDWW's calls instead of registering with a SIP server:
+
+```python
+import os
+
+from pipecat.transports.sip.connection import SIPConnection
+from pipecat.transports.sip.transport import SIPParams, SIPTransport
+
+PUBLIC_IP = os.getenv("PUBLIC_IP")
+
+
+def create_transport():
+    connection = SIPConnection(
+        user="442079460123",  # your DIDWW number, without "+"
+        domain=PUBLIC_IP,
+        reg_interval=0,
+        sip_port=5060,
+        net_interface=PUBLIC_IP,
+        audio_codecs=("PCMU", "PCMA"),
+    )
+    return SIPTransport(
+        connection,
+        SIPParams(audio_in_enabled=True, audio_out_enabled=True),
+    )
+```
+
+`net_interface` keeps a private or container address out of the call's SDP, where DIDWW would send audio to it. `on_connected` fires when the bot is ready for calls, and `on_client_connected` when a caller is on the line.
+
+### Take Several Calls at Once
+
+Each transport holds one call. For more, run one transport and pipeline per call in the same process, with identical connection settings. Above two calls, also set `max_concurrent_calls` to the number of transports on every connection. An incoming call goes to the first idle transport.
+
+When every transport is busy, the bot refuses the call with `486 Busy Here`. To send those calls elsewhere, put the trunk in a DIDWW [trunk group](https://doc.didww.com/voice/inbound-trunks/trunk-groups/index.html) and add 486 to its **Re-routing Disconnect Codes**, which leave it out by default.
+
+The [dial-in example](https://github.com/pipecat-ai/pipecat-examples/tree/main/didww-chatbot/inbound) reuses its pipelines between calls and starts each call with a fresh context.
+
+## Dial-out
+
+### Create the Outbound Trunk
+
+[Create an outbound trunk](https://doc.didww.com/voice/outbound-trunks/how-to-guides/create-outbound-trunk.html) with the **Credentials & IP-Based** method. Add the bot's public IP address to **Allowed SIP IP addresses**, and allow the DIDWW number you want to show as the caller ID. After you create the trunk, its credentials window shows the username, the password, and the hosts to send calls to.
+
+### Place a Call
+
+The connection's `user` is the caller ID, and the trunk's username goes in `auth_user`. `SIPParams.trunk` is one of the trunk's hosts:
+
+```python
+connection = SIPConnection(
+    user="442079460123",  # caller ID: your DIDWW number, without "+"
+    domain=PUBLIC_IP,
+    auth_user=os.getenv("DIDWW_OUT_USER"),
+    password=os.getenv("DIDWW_OUT_PASS"),
+    reg_interval=0,
+    net_interface=PUBLIC_IP,
+    audio_codecs=("PCMU", "PCMA"),
+)
+transport = SIPTransport(
+    connection,
+    SIPParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+        trunk="fra.eu.out.didww.com",
+    ),
+)
+
+
+@transport.event_handler("on_connected")
+async def on_connected(transport, data=None):
+    _, error = await transport.start_dialout({"phoneNumber": "447700900123"})
+    if error:
+        print(f"Call not placed: {error}")
+
+
+@transport.event_handler("on_dialout_error")
+async def on_dialout_error(transport, data):
+    print(f"Call failed: {data['errorMsg']}")
+```
+
+Write `phoneNumber` with the country code and without `+`. `on_client_connected` fires when the callee answers.
+
+## Encrypt Calls
+
+The setup above sends signaling and audio unencrypted. A bot with a fixed `sip_port` takes no inbound calls over TLS, so encrypted dial-in needs a SIP server with a TLS certificate, such as Kamailio, between DIDWW and the bot:
+
+1. Point the DIDWW trunk at the SIP server, with **Transport** set to TLS and **SRTP Mode** to SRTP SDES.
+2. Register the bot with the SIP server, with `reg_interval` left at its default. The bot encrypts audio with SRTP when the call offers it.
+
+## Troubleshooting
+
+| Symptom                                                         | What to check                                                                                                     |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| The caller cannot get through, and the bot logs nothing         | The trunk's host and port, the number's trunk and capacity, and the firewall                                      |
+| The call connects without audio, or ends after about 30 seconds | The firewall's RTP rules and `PUBLIC_IP`. DIDWW and the bot each end a call that receives no media for 30 seconds |
+| Dial-out fails with `401` or `407`                              | The trunk's username and password, and its allowed SIP IP addresses                                               |
+| Dial-out fails with `403`                                       | The trunk's caller ID and destination settings. DIDWW refuses some pairs of caller ID and destination             |
