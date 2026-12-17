@@ -8,13 +8,13 @@ A Daily SIP trunk takes calls from your carrier or PBX and sends a signed notifi
 
 ## What the Bot Gets
 
-Both trunk types use the same webhook. Pipecat Cloud reads the type from each notification:
+Both trunk types use the same webhook. Pipecat Cloud reads the type from each notification. [Choose a Trunk Type](/pipecat/telephony/daily-sip-trunk#choose-a-trunk-type) compares them:
 
 |                             | Room trunk                                                                  | `sip_client` trunk                                                     |
 | --------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | Daily provisions, per call  | A Daily room, from the trunk's `room_template`                              | A SIP account                                                          |
 | The session receives        | The room URL, an owner token for the room, and the notification as its body | The notification as its body, with the account in `body["sip_client"]` |
-| `create_transport()` builds | `DailyTransport`                                                            | `SIPTransport`                                                         |
+| `create_transport()` builds | [`DailyTransport`](/api-reference/server/services/transport/daily)          | [`SIPTransport`](/api-reference/server/services/transport/sip)         |
 | Daily connects the caller   | Once Pipecat Cloud has answered and the room's SIP worker is ready          | Once the bot has registered the account                                |
 
 ## Prerequisites
@@ -37,6 +37,8 @@ Pipecat Cloud reads the trunk's signing secret from Daily for each notification,
 
 ## Create the Trunk
 
+Both trunk types use the webhook URL above. Omit `notification.hmac`: Daily generates the secret and Pipecat Cloud reads it. [Create and Secure a Trunk](/pipecat/telephony/daily-sip-trunk#create-and-secure-a-trunk) covers the other fields and the inbound security options.
+
 <Tabs>
   <Tab title="Room trunk">
 
@@ -45,7 +47,7 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
   -H "Authorization: Bearer $DAILY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "trunk_name": "examplecorpsupport",
+    "trunk_name": "support",
     "room_template": {"sip": {"display_name": "Support Bot"}},
     "trunk_config": {"allowed_ips": ["203.0.113.0/24"], "exp_offset": 7500},
     "notification": {"webhook_url": "https://api.pipecat.daily.co/v1/public/webhooks/{organization_name}/{agent_name}/sip-trunk"}
@@ -60,7 +62,7 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
   -H "Authorization: Bearer $DAILY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "trunk_name": "examplecorpsupport",
+    "trunk_name": "support",
     "trunk_type": "sip_client",
     "trunk_config": {"allowed_ips": ["203.0.113.0/24"]},
     "sip_client_template": {"transport": "tls"},
@@ -70,6 +72,8 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
 
   </Tab>
 </Tabs>
+
+For a room trunk, `exp_offset` sets the room's lifetime; see [Call Length](#call-length).
 
 While it creates the trunk, Daily sends a signed `sip_trunk.test` request to the webhook. Pipecat Cloud answers it with 200 when the organization and agent in the URL exist, and with 404 otherwise, which fails the create with a 400.
 
@@ -90,45 +94,33 @@ async def bot(runner_args):
 
 ### Room Trunks
 
-The bot is usually in the room before the caller: Pipecat Cloud answers Daily as soon as the session starts, and Daily then connects the caller through the room's SIP worker. The caller's participant joins the room once their audio is connected, so greet the caller when they join, not when the bot does:
-
-```python
-from pipecat.frames.frames import LLMRunFrame
-
-
-# worker is the PipelineWorker that runs the bot's pipeline
-@transport.event_handler("on_first_participant_joined")
-async def on_first_participant_joined(transport, participant):
-    await worker.queue_frames([LLMRunFrame()])
-```
-
-Leave on your own timeout if no caller joins, and don't leave before the caller joins, which hangs up the call. Allow the caller at least 30 seconds. [Start the Bot](/pipecat/telephony/daily-sip-trunk#start-the-bot) has the rules.
+The bot is usually in the room before the caller: Pipecat Cloud answers Daily as soon as the session starts, and Daily then connects the caller through the room's SIP worker. `create_transport()` builds the `DailyTransport` for the room, from the same `DailyRunnerArguments` a self-hosted handler builds. [Start the Bot](/pipecat/telephony/daily-sip-trunk#start-the-bot) has the greeting handler and the rules for the bot's timeout and for when it may leave.
 
 Daily connects the caller itself, so the bot needs no `dialin_settings` and no Daily API key, unlike [Daily PSTN dial-in](/pipecat-cloud/guides/telephony/daily-dial-in). Dial-out, transfers, and recording work only if the trunk's `room_template` enables them; see [Daily SIP](/pipecat/telephony/daily-sip).
 
 ### SIP Client Trunks
 
-`create_transport()` reads the account from `body["sip_client"]` and registers it with [`SIPTransport`](/api-reference/server/services/transport/sip). Daily holds the caller until the registration arrives, then forwards the call. The agent's image needs the `sip` extra (`pipecat-ai[sip]`), which installs [baresip-python](https://pypi.org/project/baresip-python/), the SIP stack.
+`create_transport()` reads the account from `body["sip_client"]` and registers it with [`SIPTransport`](/api-reference/server/services/transport/sip), as in [Start the SIPTransport Bot](/pipecat/telephony/daily-sip-trunk#start-the-siptransport-bot). Daily holds the caller until the registration arrives, then forwards the call. The agent's image needs the `sip` extra (`pipecat-ai[sip]`), which installs [baresip-python](https://pypi.org/project/baresip-python/), the SIP stack.
 
-The account registers over the trunk's `sip_client_template.transport`, TLS unless you set another. For the stack's settings, NAT, and a symptom table for registration and audio problems, see the [runner guide's SIP section](/api-reference/server/utilities/runner/guide#sip-transport-sip).
+The same `on_first_participant_joined` handler as in [Room Trunks](#room-trunks) greets the caller, because `SIPTransport` fires it once per call. The account registers over the trunk's `sip_client_template.transport`, TLS unless you set another. For the stack's settings, NAT, and a symptom table for registration and audio problems, see the [runner guide's SIP section](/api-reference/server/utilities/runner/guide#sip-transport-sip).
 
 ## Call Length
 
 The session ends at your agent's [maximum session duration](/pipecat-cloud/fundamentals/active-sessions#session-duration-limits), whichever trunk type it serves.
 
-- **Room trunk**: Daily sets the room's `exp` from the trunk's `trunk_config.exp_offset` (default 3600 seconds). Daily's [trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#create-a-trunk) calls it the room's lifetime and says to size it to your longest call, which on Pipecat Cloud is at most the agent's maximum session duration. The example above allows a 7200-second session plus five minutes. The bot's token expires at the room's `exp`, or five minutes after the maximum session duration, whichever is earlier.
+- **Room trunk**: Daily sets the room's `exp` from the trunk's `trunk_config.exp_offset` (default 3600 seconds). Daily's [trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#create-a-trunk) calls it the room's lifetime and says to size it to your longest call, which on Pipecat Cloud is at most the agent's maximum session duration. For example, an `exp_offset` of 7500 seconds allows a 7200-second session plus five minutes. The bot's token expires at the room's `exp`, or five minutes after the maximum session duration, whichever is earlier.
 - **`sip_client` trunk**: the account expires at `sip_client.expires_at`. End the call before then if your maximum session duration is longer.
 
 ## Duplicates and Retries
 
-Pipecat Cloud starts a session for each notification it accepts.
+Pipecat Cloud starts a session for each notification it accepts and does not deduplicate. [Make the Handler Idempotent](/pipecat/telephony/daily-sip-trunk#make-the-handler-idempotent) describes the failover and retry cases.
 
-- A carrier failover sends a second notification for the same call, marked `call.duplicate: true`, with its own room or account. It gets its own session. One of the two receives the caller; the other leaves on its no-caller timeout.
-- Daily retries a notification that gets no 2xx in time. If the first delivery started a session but Daily didn't receive the answer, the retry starts a second one. On a room trunk, both bots join the same room, and the caller joins it once.
+- A carrier failover sends a second notification marked `call.duplicate: true`, with its own room or account. It gets its own session. One of the two receives the caller; the other leaves on its no-caller timeout.
+- If Daily retries a notification whose first answer it did not receive, the retry starts a second session. On a room trunk, both bots join the same room.
 
 ## Troubleshooting
 
-Daily retries a refused notification while its time budget lasts. When every attempt fails, the caller hears `480 Notification Failed` after about 12 seconds.
+Daily retries a refused notification while its time budget lasts, as described in [Respond Within the Budget](/pipecat/telephony/daily-sip-trunk#respond-within-the-budget). When every attempt fails, the caller hears `480 Notification Failed` after about 12 seconds.
 
 | Pipecat Cloud answers                                                                        | Cause                                                                                                                     |
 | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
