@@ -1,10 +1,8 @@
 ---
 title: "EMA Lightning Text-to-Speech"
 sidebarTitle: "EMA Lightning"
-description: "EMATTSService runs EMA Lightning Turkish TTS locally on CPU or GPU: one voice, streaming audio, no API key or network calls."
+description: "EMATTSService runs EMA Lightning Turkish TTS locally on CPU or GPU, streaming each sentence. No API key or network calls."
 ---
-
-{/* TODO(pipecat-ema): confirm every API detail on this page against the released package before opening the PR. */}
 
 import { CommunityMaintained } from "/snippets/community-maintained.mdx";
 
@@ -17,15 +15,15 @@ import { CommunityMaintained } from "/snippets/community-maintained.mdx";
 ## Overview
 
 `EMATTSService` runs [EMA Lightning](https://github.com/canberk7/ema-lightning),
-a small Turkish text-to-speech model (8.6M parameters, about 34 MB), inside your
-Pipecat pipeline. It runs on your own CPU or GPU, offline: no text or audio
-leaves the machine.
+a small Turkish text-to-speech model (8.6M parameters), inside your Pipecat
+pipeline. It runs locally on CPU or GPU and streams each sentence as it is
+synthesized. No text or audio leaves the machine.
 
-EMA Lightning reads Turkish text as people write it. Numbers, dates, times,
-amounts and units are spelled out by its built-in
-[normalizer-tr](https://github.com/erdemtuna/normalizer-tr) step, so you don't
-need the [Turkish Text
-Normalizer](/api-reference/server/extensions/pipecat-normalizer-tr) with it.
+EMA Lightning reads numbers, amounts, dates and abbreviations aloud itself,
+through [normalizer-tr](https://github.com/erdemtuna/normalizer-tr) with its
+`fallback` policy, so the LLM's text goes to it as written. Don't add the
+[Turkish Text Normalizer](/api-reference/server/extensions/pipecat-normalizer-tr)
+to this service; the text would be normalized twice.
 
 <CardGroup cols={2}>
   <Card
@@ -33,7 +31,7 @@ Normalizer](/api-reference/server/extensions/pipecat-normalizer-tr) with it.
     icon="github"
     href="https://github.com/erdemtuna/pipecat-ema"
   >
-    Source code, example and issues
+    Source code, guides, examples and issues
   </Card>
   <Card
     title="PyPI Package"
@@ -55,54 +53,85 @@ Normalizer](/api-reference/server/extensions/pipecat-normalizer-tr) with it.
 
 This is a community-maintained package distributed separately from `pipecat-ai`:
 
-{/* TODO(pipecat-ema): confirm the package name and any extras (e.g. a CPU-only PyTorch note). */}
-
 ```bash
 uv add pipecat-ema
 ```
 
+It brings PyTorch through `ema-lightning`. On Linux without an NVIDIA GPU,
+install the CPU build of PyTorch first to skip about 1.5 GB of CUDA packages.
+See [Devices](https://github.com/erdemtuna/pipecat-ema/blob/main/docs/devices.md).
+
 ## Prerequisites
 
-No account and no API key. The model weights (about 34 MB) are downloaded from
-Hugging Face on first use; once cached, set `HF_HUB_OFFLINE=1` to run without
-Hub requests.
-
-{/* TODO(pipecat-ema): confirm supported Python and PyTorch versions (engine: CPython 3.11 to 3.13, PyTorch 2.1 or newer). */}
+No account and no API key. Python 3.11 to 3.13. The first start downloads the
+model weights (about 34 MB) from Hugging Face; once they are cached, set
+`HF_HUB_OFFLINE=1` to run without Hub requests.
 
 ## Configuration
 
-{/* TODO(pipecat-ema): replace these with the released constructor arguments and defaults. */}
-
-<ParamField path="device" type="str" default="None">
-  Where the model runs, for example `"cpu"` or `"cuda"`. By default the GPU is
-  used if there is one.
+<ParamField path="device" type="str" default="auto">
+  Where the model runs: `"auto"` (CUDA when available, otherwise CPU), `"cpu"`,
+  `"cuda"` or `"cuda:N"`.
 </ParamField>
 
-{/* TODO(pipecat-ema): EMA's stream() resamples to the requested sample_rate (Diyalog uses 24000). Fill in the default pipecat-ema picks. */}
+<ParamField path="lightning" type="bool" default="False">
+  On CUDA, compile the model and record CUDA graphs when it loads. Loads slower
+  and synthesizes faster. Ignored on CPU.
+</ParamField>
+
+<ParamField path="warmup" type="bool" default="True">
+  Load the model and synthesize a short phrase in the background when the
+  pipeline starts, so the first reply doesn't wait for it. Importing PyTorch
+  alone can take 12 to 21 seconds on a cold start.
+</ParamField>
+
+<ParamField path="model" type="ema_lightning.EMA" default="None">
+  An EMA Lightning model you already loaded. `device` and `lightning` are then
+  ignored.
+</ParamField>
 
 <ParamField path="sample_rate" type="int" default="None">
-  Output sample rate.
+  Output sample rate. Defaults to the pipeline's rate. EMA produces 48, 24, 16
+  and 8 kHz itself; any other rate is made at 48 kHz and resampled by Pipecat.
 </ParamField>
-
-{/* TODO(pipecat-ema): confirm whether a Settings class exists and list its fields, or remove this entry. */}
 
 <ParamField path="settings" type="EMATTSService.Settings" default="None">
-  Runtime-configurable settings.
+  Runtime-configurable settings. See [Settings](#settings) below.
 </ParamField>
 
-See the [source repository](https://github.com/erdemtuna/pipecat-ema) for the
-full list of arguments.
+Other `TTSService` arguments, such as `text_transforms`, are passed through.
+The service aggregates text into sentences by default.
+
+### Settings
+
+Runtime-configurable settings passed via the `settings` constructor argument
+using `EMATTSService.Settings(...)`. Change them while the pipeline runs with a
+`TTSUpdateSettingsFrame`; the change applies from the next sentence.
+
+| Parameter | Type          | Default | Description                                                            |
+| --------- | ------------- | ------- | ---------------------------------------------------------------------- |
+| `speed`   | `float`       | `1.0`   | Speaking rate, from 0.25 to 4.                                         |
+| `seed`    | `int \| None` | `None`  | A non-negative integer makes the audio reproducible. `None` is random. |
+
+EMA Lightning has one Turkish voice, so `voice` and `language` changes have no
+effect.
 
 ## Usage
 
-{/* TODO(pipecat-ema): confirm the import path, constructor and any warmup step. */}
+EMA Lightning reads Markdown symbols aloud, so strip Markdown if your LLM
+produces it:
 
 ```python
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.utils.text.transforms import strip_markdown
 
 from pipecat_ema import EMATTSService
 
-tts = EMATTSService(device="cpu")
+tts = EMATTSService(
+    device="auto",
+    settings=EMATTSService.Settings(speed=1.0),
+    text_transforms=[("*", strip_markdown)],
+)
 
 pipeline = Pipeline(
     [
@@ -117,10 +146,11 @@ pipeline = Pipeline(
 )
 ```
 
+When the user interrupts, synthesis stops and no more audio is sent. Word
+timestamps are not emitted yet.
+
 ## Compatibility
 
-{/* TODO(pipecat-ema): fill in the tested Pipecat and ema-lightning versions. */}
-
-Tested with Pipecat TODO. Check the [source
+Tested with Pipecat 1.12.0 and 1.18.0. Check the [source
 repository](https://github.com/erdemtuna/pipecat-ema) for the latest tested
 version and changelog.
