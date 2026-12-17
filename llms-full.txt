@@ -18350,7 +18350,18 @@ Combine Daily's WebRTC transport with SIP-based telephony providers.
 - **Transport:** WebRTC with SIP forwarding
 - **Use case:** Leverage existing Twilio workflows with Daily's transport benefits
 
+[**Daily SIP Guide →**](./daily-sip)
 [**Daily + Twilio SIP Guide →**](./twilio-daily-sip)
+
+### Daily SIP Trunk
+
+Receive inbound calls from your own carrier, hosted PBX, CPaaS, or CCaaS through a Daily SIP trunk. Daily sends a signed webhook for each call and your handler starts the bot. A trunk is one of two types:
+
+- **Room trunk (preferred):** Daily creates a Daily room for each call from the trunk's `room_template`, and the bot joins it with [`DailyTransport`](/api-reference/server/services/transport/daily). The trunk is one leg of the call and stays in place. Dial-out, recording, and transfers are features of the Daily room: a warm transfer dials out from the room and the call stays in the room, bridged with Daily's track subscriptions, and a cold transfer sends a SIP REFER to the caller's side with the target SIP URI, so the caller's carrier or PBX connects to the target and the room disconnects. This type supports the more complex use cases.
+- **`sip_client` trunk:** Daily provisions a SIP account for each call, and the bot registers it with [`SIPTransport`](/api-reference/server/services/transport/sip). Cold and warm transfers are the bot's work: it sends a SIP REFER to the caller's side, so they work only if the caller's carrier, PBX, or CPaaS processes the REFER.
+
+**Setup:** create a trunk, point your carrier or PBX at its SIP URI, and host a webhook that Daily calls for each inbound call.
+
 [**Daily SIP Trunk Guide →**](./daily-sip-trunk)
 
 ### Native SIP (SIPTransport)
@@ -19313,7 +19324,7 @@ A Daily SIP trunk takes inbound calls from your carrier or PBX and sends a signe
 
 A trunk is one of two types, set when you create it:
 
-- **Room trunk**: Daily creates a Daily room for each call from the trunk's `room_template`, and the bot joins it with `DailyTransport`. Room features such as dial-out and recording are the room's, covered in [Daily SIP](/pipecat/telephony/daily-sip) and Daily's [SIP trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk).
+- **Room trunk**: Daily creates a Daily room for each call from the trunk's `room_template`, and the bot joins it with [`DailyTransport`](/api-reference/server/services/transport/daily). Room features such as dial-out and recording are the room's, covered in [Daily SIP](/pipecat/telephony/daily-sip) and Daily's [SIP trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk).
 - **`sip_client` trunk**: Daily provisions a SIP account for each call and puts its credentials in the notification. The bot registers that account with [`SIPTransport`](/api-reference/server/services/transport/sip), a plain SIP endpoint. Any account can use `SIPTransport`; using it with Daily's SIP network needs a paid Daily account.
 
 This trunk is unrelated to `SIPParams.trunk` and `reg_interval=0` on `SIPTransport`, which describe how the bot dials out through a carrier.
@@ -19327,37 +19338,41 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
   -H "Authorization: Bearer $DAILY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "trunk_name": "examplecorpsupport",
+    "trunk_name": "support",
     "room_template": {"sip": {"display_name": "Support Bot"}},
     "trunk_config": {"allowed_ips": ["203.0.113.0/24"]},
-    "notification": {"webhook_url": "https://agent.example.com/daily-sip-trunk-webhook"}
+    "notification": {
+      "webhook_url": "https://agent.example.com/daily-sip-trunk-webhook",
+      "hmac": "<your base64-encoded secret>"
+    }
   }'
 ```
 
 `room_template` holds the properties of each room Daily creates for a call, such as recording and the `sip` block. Daily's [trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#create-a-trunk) describes it.
 
-The response carries `sip_uri`, the address your carrier sends calls to, and `config.notification.hmac`, the secret that signs every notification. Omit `hmac` on create and Daily generates one. Set `hmac` to `null` on update to rotate it.
+Generate a base64-encoded secret, for example with `openssl rand -base64 32`. Set it as `SIP_TRUNK_HMAC` on the webhook server before starting it, and give Daily the same value in `notification.hmac`. The create response includes that value as `config.notification.hmac` and the carrier address as `sip_uri`.
 
-Daily sends a signed `sip_trunk.test` request to `webhook_url` when you create or update a trunk, once and with an 8 second deadline. The create or update fails with 400 unless your endpoint answers 2xx. A Daily-generated secret does not exist until the create call returns, so a handler that does not hold it yet accepts `sip_trunk.test` and verifies every other event.
+Daily sends a signed `sip_trunk.test` request to `webhook_url` on create and on updates that touch `notification`. The one-shot probe has an 8-second deadline, and the API returns 400 unless your endpoint answers 2xx. Daily can also generate a secret when you omit `hmac` on create or set it to `null` on update. In that case the probe arrives before you receive the secret. Use an explicit secret so the handler can verify the probe before acknowledging it.
+
+To rotate a live trunk's secret, generate a replacement and deploy the handler with the current `SIP_TRUNK_HMAC` and the replacement in `SIP_TRUNK_NEXT_HMAC` on every worker. Update the trunk's `notification.hmac` to the replacement. Daily signs the update probe with that key, and the handler accepts notifications signed with either key during the rollout. After the update succeeds and in-flight deliveries finish, deploy again with the replacement in `SIP_TRUNK_HMAC` and remove `SIP_TRUNK_NEXT_HMAC`.
 
 ### Inbound Security
 
-A trunk accepts a call only if it passes the trunk's gate. Both trunk types are gated the same way. Set one or more of:
+Both trunk types use the same admission rules. Configure an IP allowlist, a digest credential, or both. When you configure both, each call must satisfy both checks.
 
 - **Credential** (`trunk_config.credential`): Daily challenges each inbound INVITE with a digest (407) and checks the username and password.
 - **Static IP allow-list** (`trunk_config.allowed_ips`): only INVITEs from these addresses get through.
-- **Open** (`trunk_config.is_open: true`): accepts calls from any source.
 
-A trunk needs `allowed_ips` or `credential`, or must be created with `is_open: true`. When you set both `allowed_ips` and `credential`, a call must satisfy both.
+For a quick test, an open trunk (`trunk_config.is_open: true`) accepts calls from any source. Daily rejects `is_open: true` when you also configure `allowed_ips` or `credential`. Use at least one of those checks for a production trunk.
 
-The settings protect the carrier-to-Daily leg only. Four legs carry a call:
+The settings protect the carrier-to-Daily leg only. Two legs are common to both trunk types and two belong to a `sip_client` trunk:
 
-| Leg                                                                    | Protected by                                                                                                 |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Carrier to Daily                                                       | The trunk's `allowed_ips` and `credential`. It is the only inbound gate.                                     |
-| Daily to your webhook                                                  | The HMAC signature on each notification, see [Verify the Signature](#verify-the-signature).                  |
-| Daily to the bot's registered account                                  | Nothing. Registered endpoints do no checks of their own.                                                     |
-| Calls the bot creates, such as a second `SIPConnection` for a transfer | Your own configuration, see [SIP Transport security](/api-reference/server/services/transport/sip#security). |
+| Leg                                                                                         | Protected by                                                                                                 |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Carrier to Daily                                                                            | The trunk's `allowed_ips` and `credential`. It is the only inbound gate.                                     |
+| Daily to your webhook                                                                       | The HMAC signature on each notification, see [Verify the Signature](#verify-the-signature).                  |
+| Daily to the bot's registered account (`sip_client` trunk)                                  | Nothing. Registered endpoints do no checks of their own.                                                     |
+| Calls the bot creates, such as a second `SIPConnection` for a transfer (`sip_client` trunk) | Your own configuration, see [SIP Transport security](/api-reference/server/services/transport/sip#security). |
 
 The notification carries `call.From`, `call.To` and `call.sourceIp`, so your handler or bot can apply checks of its own before it answers.
 
@@ -19370,12 +19385,12 @@ For each inbound call, Daily sends a `sip_trunk.incoming` notification to `webho
   "event": "sip_trunk.incoming",
   "trunk": {
     "id": "5c2bba9e-0000-4000-8000-000000000000",
-    "trunk_name": "examplecorpsupport"
+    "trunk_name": "support"
   },
   "call": {
     "sipCallIdHeader": "a84b4c76e66710@203.0.113.7",
     "From": "sip:+12125550100@203.0.113.7",
-    "To": "sip:+12125550101@examplecorpsupport.siptrunk.sip-us.daily.co",
+    "To": "sip:+12125550101@examplecorp-support.siptrunk.sip-us.daily.co",
     "duplicate": false
   },
   "room": {
@@ -19402,7 +19417,7 @@ def verify_signature(timestamp: str, signature: str, raw_body: bytes, secret_b64
     if not timestamp or not signature or not secret_b64:
         return False
     try:
-        key = base64.b64decode(secret_b64)
+        key = base64.b64decode(secret_b64, validate=True)
     except ValueError:
         return False
     digest = hmac.new(key, f"{timestamp}.".encode() + raw_body, hashlib.sha256).digest()
@@ -19415,71 +19430,105 @@ Daily's trunk guide has the same recipe in [Verify the signature](https://docs.d
 
 Answer with a 2xx status, in any body, before you do the slow work, and start the bot in a background task. A redirect counts as a failure. Daily allows about 12 seconds from the INVITE for the whole exchange, shared with its own call setup. Daily makes up to 3 attempts inside that budget and does not retry an attempt that times out. When every attempt fails, Daily rejects the call with `480 Notification Failed`.
 
-This handler follows that order. `bot` is your bot's entry point:
+This single-worker example uses FastAPI's background tasks to start `bot` after sending the response. Use the `verify_signature` function above in the same module:
 
 ```python
 import asyncio
 import json
 import os
+from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
-from pipecat.runner.types import RunnerArguments
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from pipecat.runner.types import DailyRunnerArguments, RunnerArguments
 
 from bot import bot
 
 app = FastAPI()
-SECRET = os.getenv("SIP_TRUNK_HMAC", "")
-sessions: set[asyncio.Task] = set()
+SECRET = os.environ["SIP_TRUNK_HMAC"]
+NEXT_SECRET = os.getenv("SIP_TRUNK_NEXT_HMAC", "")
+seen_branches: set[tuple[str, str, str]] = set()
+
+
+def runner_args(data: dict) -> RunnerArguments:
+    session_id = str(uuid4())
+    if "room" in data:  # room trunk: join the room Daily created
+        return DailyRunnerArguments(room_url=data["room"]["url"], body=data, session_id=session_id)
+    return RunnerArguments(body=data, session_id=session_id)  # sip_client trunk
+
+
+async def start_bot_once(data: dict, branch: tuple[str, str, str]):
+    if branch in seen_branches:
+        return
+    seen_branches.add(branch)
+    asyncio.get_running_loop().call_later(60, seen_branches.discard, branch)
+    await bot(runner_args(data))
 
 
 @app.post("/daily-sip-trunk-webhook")
-async def webhook(request: Request):
-    raw = await request.body()  # read before any JSON parsing
-    data = json.loads(raw)
-    if data.get("event") == "sip_trunk.test":
-        return {"status": "OK"}
-    headers = request.headers
-    if not verify_signature(
-        headers.get("x-siptrunk-timestamp", ""),
-        headers.get("x-siptrunk-signature", ""),
-        raw,
-        SECRET,
+async def webhook(request: Request, background_tasks: BackgroundTasks):
+    raw = await request.body()
+    timestamp = request.headers.get("x-siptrunk-timestamp", "")
+    signature = request.headers.get("x-siptrunk-signature", "")
+    if not any(
+        verify_signature(timestamp, signature, raw, secret)
+        for secret in (SECRET, NEXT_SECRET)
     ):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    data = json.loads(raw)
+    event = data.get("event")
+    if event == "sip_trunk.test":
+        return {"status": "OK"}
+    if event != "sip_trunk.incoming":
+        raise HTTPException(status_code=400, detail="Unexpected webhook event")
+
     call_id = data["call"]["sipCallIdHeader"]
-    task = asyncio.create_task(bot(RunnerArguments(body=data, session_id=call_id)))
-    sessions.add(task)  # keep a reference so the task is not garbage-collected
-    task.add_done_callback(sessions.discard)
+    if "sip_client" in data:
+        branch = (call_id, "sip_client", data["sip_client"]["username"])
+    else:
+        branch = (call_id, "room", data["room"]["name"])
+    background_tasks.add_task(start_bot_once, data, branch)
     return {"status": "OK"}
 ```
 
 ### Make the Handler Idempotent
 
-Daily can deliver the same notification more than once, so a handler must tolerate repeats. Daily also marks a carrier failover with `call.duplicate: true`: a second notification for the same `call.sipCallIdHeader` with a different `room`. Answer it with 2xx and serve it, because either branch can be the one that carries the caller. Join each notified room: one receives the caller, and the other stays empty and cleans up. A handler that keeps state keys it on `(call.sipCallIdHeader, room.name)`, never on `call.sipCallIdHeader` alone. The handler above keeps none. Across several workers, a retry can reach a different worker than the first delivery, so keep any such state in a store they share.
+Daily can deliver the same notification more than once. Return 2xx for every delivery and start one bot per branch. A room branch is identified by `(call.sipCallIdHeader, room.name)`. A carrier failover can reuse the Call-ID with a different room and set `call.duplicate: true`. Start a bot in each room with its own session ID. One room receives the caller, and the other stays empty until the bot's timeout.
+
+The example claims each branch before starting the bot and retains the claim for 60 seconds, covering Daily's retry window even when a bot exits quickly. The in-memory claim works within one worker. For multiple workers, use a shared store with an atomic claim and an expiry that covers the retry window.
 
 For the notification's duplicate fields, see Daily's [duplicate notifications](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#duplicate-notifications-carrier-failover) section.
 
 ### Start the Bot
 
-Pass the whole notification to the bot as `RunnerArguments.body`. A room trunk's bot reads `body["room"]["url"]` and joins that room with `DailyTransport`; [Daily SIP](/pipecat/telephony/daily-sip) shows the transport setup and the room's SIP features. When the bot joins, the room's SIP worker registers and Daily forwards the call.
+Pass the whole notification to the bot as the arguments' `body`. For a room trunk the handler above builds `DailyRunnerArguments` with the notification's `room.url`, and `create_transport()` turns them into a `DailyTransport` that joins the room. `token` is optional on `DailyRunnerArguments`; pass a meeting token if the room requires one. [Daily SIP](/pipecat/telephony/daily-sip) covers the room's SIP features. Daily's SIP server manages the registration and signaling for the trunk and the room, and connects the caller.
 
 Three rules from Daily's [guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#connect-your-bot) apply to the bot:
 
-- Wait for the dial-in participant to join with a live audio track before greeting.
+- Wait for the caller's participant to join before greeting. It joins once the caller's audio is connected.
 - Leave on your own timeout if no caller joins. You can be notified about a call that never arrives, and nothing else ends the bot's wait.
 - Do not leave before the caller joins. By default the caller is hung up when the bot leaves the room.
+
+```python
+from pipecat.frames.frames import LLMRunFrame
+
+
+# worker is the PipelineWorker that runs the bot's pipeline
+@transport.event_handler("on_first_participant_joined")
+async def on_first_participant_joined(transport, participant):
+    await worker.queue_frames([LLMRunFrame()])
+```
 
 For where a production bot runs, see [Telephony in Production](/pipecat/deployment/telephony-in-production) and [Running Bots in Production](/pipecat/deployment/running-bots-in-production).
 
 ## Connect a Carrier or PBX
 
-Point your carrier or PBX at the trunk's `sip_uri`, for example `sip:examplecorpsupport.siptrunk.sip-us.daily.co`, and use the exact value the create call returns. The trunk accepts one INVITE per call, authenticated by its IP allow-list or digest challenge. It does not accept REGISTER from your carrier.
+Point your carrier or PBX at the trunk's `sip_uri`, for example `sip:examplecorp-support.siptrunk.sip-us.daily.co`, and use the exact value the create call returns. The trunk accepts one INVITE per call, authenticated by its IP allow-list or digest challenge. It does not accept REGISTER from your carrier.
 
 Send SIP over TLS on port 5061 in production. UDP and TCP on port 5060 are available for testing. Daily has setup guides for [Twilio](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk/twilio), [Telnyx](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk/telnyx) and [Vonage](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk/vonage).
 
 ## Transfers and Dial-Out
 
-A Daily SIP trunk is inbound-only; it does not place outbound calls. On a room trunk, dial-out and transfers are the room's features, covered in [Daily SIP](/pipecat/telephony/daily-sip). For a `sip_client` trunk, see [Transfers and Dial-Out for SIP Clients](#transfers-and-dial-out-for-sip-clients).
+A Daily SIP trunk is inbound-only; it does not place outbound calls. On a room trunk, the trunk is one leg of the call and stays in place, and dial-out and transfers are the room's features. A warm transfer dials out from the room, and the call stays in the room: the bot bridges the caller and the specialist with Daily's track subscriptions, as in the [warm transfer example](https://github.com/pipecat-ai/pipecat-examples/tree/main/phone-chatbot/daily-pstn-warm-transfer). A cold transfer sends a SIP REFER from the room to the remote SIP address (the caller's side) with the target SIP URI. The remote then connects to the target, and the room disconnects. [Daily SIP](/pipecat/telephony/daily-sip) covers dial-out, and [Call Transfers](/pipecat/telephony/daily-pstn#call-transfers) in Daily PSTN covers both transfer patterns. For a `sip_client` trunk, see [Transfers and Dial-Out for SIP Clients](#transfers-and-dial-out-for-sip-clients).
 
 ## SIP Client Trunks
 
@@ -19494,11 +19543,14 @@ curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
   -H "Authorization: Bearer $DAILY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "trunk_name": "examplecorpsupport",
+    "trunk_name": "support",
     "trunk_type": "sip_client",
     "trunk_config": {"allowed_ips": ["203.0.113.0/24"]},
     "sip_client_template": {"transport": "tls"},
-    "notification": {"webhook_url": "https://agent.example.com/daily-sip-trunk-webhook"}
+    "notification": {
+      "webhook_url": "https://agent.example.com/daily-sip-trunk-webhook",
+      "hmac": "<your base64-encoded secret>"
+    }
   }'
 ```
 
@@ -19513,34 +19565,39 @@ The notification carries the per-call account in `sip_client` in place of `room`
   "event": "sip_trunk.incoming",
   "trunk": {
     "id": "5c2bba9e-0000-4000-8000-000000000000",
-    "trunk_name": "examplecorpsupport"
+    "trunk_name": "support"
   },
   "call": {
     "sipCallIdHeader": "a84b4c76e66710@203.0.113.7",
     "From": "sip:+12125550100@203.0.113.7",
-    "To": "sip:+12125550101@examplecorpsupport.siptrunk.sip-us.daily.co",
+    "To": "sip:+12125550101@examplecorp-support.siptrunk.sip-us.daily.co",
     "duplicate": false
   },
   "sip_client": {
     "username": "call-8f3a1c",
     "password": "per-call-password",
-    "domain": "examplecorpsupport.sip-us.daily.co",
+    "domain": "examplecorp.sip-us.daily.co",
     "transport": "tls"
   }
 }
 ```
 
-A handler that keeps state keys it on `(call.sipCallIdHeader, sip_client.username)`, because a `call.duplicate: true` notification carries its own account.
+The webhook example identifies a SIP client branch by `(call.sipCallIdHeader, sip_client.username)`. A `call.duplicate: true` notification with a different account starts its own bot, and a retry for the same account receives 2xx without starting another bot.
 
 ### Start the SIPTransport Bot
 
-Pass the whole notification to the bot as `RunnerArguments.body`. With `create_transport()` a `sip_client` trunk needs no further code: it reads `body["sip_client"]` (`username`, `password`, `domain` and `transport`) and builds the `SIPTransport` connection, as in [Creating the transport with the runner](/api-reference/server/services/transport/sip#creating-the-transport-with-the-runner). The bot registers the account, and Daily holds the caller until the registration arrives, then forwards the call. The per-call credential lasts 24 hours by default.
+Pass the whole notification to the bot as `RunnerArguments.body`. With `create_transport()` a `sip_client` trunk needs no further code: it reads `body["sip_client"]` (`username`, `password`, `domain` and `transport`) and builds the `SIPTransport` connection, as in [Creating the transport with the runner](/api-reference/server/services/transport/sip#creating-the-transport-with-the-runner). The bot registers the account, and Daily holds the caller until the registration arrives, then forwards the call. The `on_first_participant_joined` handler shown for room trunks greets the caller here too, because `SIPTransport` fires it once per call. The per-call credential lasts 24 hours by default.
 
 The development runner serves `POST /daily-sip-trunk-webhook` with `-t sip`. It does not verify the signature, so use it behind a tunnel for development only.
 
 ### Transfers and Dial-Out for SIP Clients
 
-Everything past the first call is the bot's work. A second dial-in or dial-out needs another SIP client with its own credentials, and recording is yours to do. A warm transfer needs a second [`SIPConnection`](/api-reference/server/services/transport/sip#sipconnection), with the bot staying in the media path.
+Everything past the first call is the bot's work. A second dial-in or dial-out needs another SIP client with its own credentials, and recording is yours to do. Transfers are the bot's work too, and both send the SIP REFER to the caller's side across the trunk, not to Daily:
+
+- **Cold transfer**: [`sip_refer()`](/api-reference/server/services/transport/sip#sip_refer) sends a REFER to the caller with the target SIP URI. The caller connects to the target, and the call to the bot ends.
+- **Warm transfer**: [`sip_attended_transfer()`](/api-reference/server/services/transport/sip#sip_attended_transfer) has the bot open a second [`SIPConnection`](/api-reference/server/services/transport/sip#sipconnection) to the target. Attended transfer exists only on `SIPTransport` in the bot, not in Daily's APIs. When the bot and the target are done, the bot sends the caller a REFER with the target SIP URI and a Replaces header that identifies the bot's call to the target. The caller connects to the target in place of the bot, and both of the bot's calls end.
+
+Because the REFER goes to the caller's side, both transfers need the caller's carrier, PBX, or CPaaS to process it.
 
 # Daily + Twilio SIP
 Source: https://docs.pipecat.ai/pipecat/telephony/twilio-daily-sip.md
@@ -45022,7 +45079,7 @@ The `sip` extra installs [baresip-python](https://pypi.org/project/baresip-pytho
 
 ## Prerequisites
 
-A SIP account to register with, or a Daily domain to provision one on. `SIPTransport` is not tied to a SIP provider: the bot needs credentials (`user` and `password`) for a registrar, or a trunk that trusts it. With the [development runner](/api-reference/server/utilities/runner/guide#sip-transport-sip), a bot with no configured account gets a temporary Daily SIP client (`DAILY_API_KEY`). See [`DailyRESTHelper`](/api-reference/server/utilities/daily/rest-helper) to create SIP clients yourself on Daily's SIP network.
+A SIP account to register with, a Daily domain to provision one on, or a [Daily SIP trunk](/pipecat/telephony/daily-sip-trunk), which sends each call's account in a webhook. `SIPTransport` is not tied to a SIP provider: the bot needs credentials (`user` and `password`) for a registrar, or a trunk that trusts it. With the [development runner](/api-reference/server/utilities/runner/guide#sip-transport-sip), a bot with no configured account gets a temporary Daily SIP client (`DAILY_API_KEY`). See [`DailyRESTHelper`](/api-reference/server/utilities/daily/rest-helper) to create SIP clients yourself on Daily's SIP network.
 
 The fastest way to hear the transport is that zero-configuration path: with `DAILY_API_KEY` set, `python bot.py -t sip -d` provisions a temporary SIP client, logs its dialable URI (`Created Daily SIP client: sip:pipecat-<id>@<domain>.sip-us.daily.co`), and deletes it when the bot exits. Dial that URI from any SIP softphone and the bot answers. The [runner guide](/api-reference/server/utilities/runner/guide#sip-transport-sip) covers the other two account sources, a Daily SIP trunk and a plain SIP account on any registrar.
 
@@ -45289,7 +45346,7 @@ async def on_connected(transport, data=None):
 
 ### Creating the transport with the runner
 
-Under the development runner, or on Pipecat Cloud, `create_transport()` builds the connection from the runner arguments, so the bot code is the same everywhere:
+Under the development runner, or on Pipecat Cloud, `create_transport()` builds the connection from the runner arguments, so the bot code is the same everywhere. For a Daily SIP trunk, the account comes from the notification's `sip_client` block; see [Daily SIP Trunk](/pipecat/telephony/daily-sip-trunk#start-the-siptransport-bot):
 
 ```python
 from pipecat.runner.utils import create_transport
