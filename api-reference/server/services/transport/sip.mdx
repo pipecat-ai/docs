@@ -93,11 +93,12 @@ from pipecat.transports.sip.transport import SIPParams, SIPTransport
 | `auto_answer`           | `bool`                   | `True`  | Answer inbound calls as they arrive, accepting video when a video direction is enabled. When `False`, the call keeps ringing until you call `connection.answer()` or `connection.reject()`.                                       |
 | `trunk`                 | `str \| None`            | `None`  | Domain (or `host:port`) that turns a `phoneNumber` dial-out into `sip:+E164@trunk`. Without it, dial-out requires a full `sipUri`.                                                                                                |
 | `audio_out_10ms_chunks` | `int`                    | `2`     | Number of 10 ms chunks per outbound audio buffer. The default sends 20 ms buffers, matching typical RTP packet time.                                                                                                              |
-| `hold_mixer`            | `BaseAudioMixer \| None` | `None`  | Music the caller hears while the bot speaks to the target of a steered attended transfer, such as a `SoundfileMixer`. Started at the transport's output sample rate; its sound must be mono. `None` leaves the caller in silence. |
+| `hold_mixer`            | `BaseAudioMixer \| None` | `None`  | Music the caller hears while the bot speaks to the target of a steered attended transfer, or while the target of `sip_call_transfer()` rings, such as a `SoundfileMixer`. Started at the transport's output sample rate; its sound must be mono. `None` leaves the caller in silence during a steered attended transfer, and plays a ring tone during `sip_call_transfer()`. |
+| `call_transfer_max_secs` | `float \| None` | `7200.0` | The longest a call connected by `sip_call_transfer()` (or a bridged attended transfer) lasts, in seconds, before both parties are hung up. `None` removes the limit. |
 
 ### SIPConnection
 
-A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.media_encrypted` reports whether the active call's audio is encrypted with SRTP, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on. `transport.connection` returns it, including when [`create_transport()`](#creating-the-transport-with-the-runner) built it. Its constructor arguments are plain types; the underlying binding never appears in application code.
+A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.media_encrypted` reports whether the active call's audio is encrypted with SRTP, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on, and `bridge(other)` and `unbridge()` connect the audio of this connection's call to another connection's call inside the SIP stack (`bridged` reports whether it is). `dial()` takes an optional `display_name`, the name the far end sees beside this side's address on that call. `transport.connection` returns it, including when [`create_transport()`](#creating-the-transport-with-the-runner) built it. Its constructor arguments are plain types; the underlying binding never appears in application code.
 
 One connection serves one transport instance, since the transport binds its handlers to the connection it is given. Connections that share a `user` and `domain` share one registration: an inbound call goes to the first idle connection, and a call that finds every connection busy is refused with 486. Those connections must agree on `transport`, `registrar`, `password`, `auth_user`, `audio_codecs`, `dtmf_mode`, `media_encryption`, and `extra_params`.
 
@@ -405,14 +406,14 @@ await transport.sip_attended_transfer(settings) -> str | None
 
 Dials `settings["toEndPoint"]` on a consult leg, waits for it to answer, then sends a REFER with a Replaces header so the two peers connect directly. Both of the bot's legs close, and the active call's close is reported with reason `"transferred"`. If the transfer fails, the original call resumes. Takes an optional `sessionId`, and an optional `sipHeaders` dict of headers sent on the consult call to the target.
 
-`sip_refer()` and `sip_attended_transfer()` need a peer that processes REFER, such as a SIP PBX or registrar (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk.
+`sip_refer()` and `sip_attended_transfer()` need a peer that processes REFER, such as a SIP PBX or registrar (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk. For a far end that does not, use [`sip_call_transfer()`](#sip_call_transfer).
 
 ### Steered attended transfer
 
 ```python
 await transport.sip_start_attended_transfer(settings) -> str | None
 await transport.sip_brief_attended_transfer() -> str | None
-await transport.sip_complete_attended_transfer() -> str | None
+await transport.sip_complete_attended_transfer(bridge=False) -> str | None
 await transport.sip_cancel_attended_transfer() -> str | None
 ```
 
@@ -421,10 +422,10 @@ An attended transfer in which the bot speaks to the target before connecting the
 1. `sip_start_attended_transfer()` calls `settings["toEndPoint"]` and returns at once; the bot keeps talking to the caller while the target rings. It takes the same optional `sessionId` and `sipHeaders` as `sip_attended_transfer()`, and returns an error if a transfer is already in progress.
 2. `on_attended_transfer_answered` fires when the target picks up; `on_attended_transfer_failed` fires when it does not answer within 30 seconds, rejects the call, or hangs up later.
 3. `sip_brief_attended_transfer()` moves the pipeline to the target's call, so the bot hears and speaks to the target while the caller hears `SIPParams.hold_mixer`. It can be called before the target answers. Speech still queued for the caller is dropped, so call it after the bot has finished speaking to them.
-4. `sip_complete_attended_transfer()` sends a REFER with a Replaces header so the caller and the target connect directly. It returns an error if the target has not answered. Both calls close, and the caller's close is reported with reason `"transferred"`. If the far end refuses, the target is dropped and the pipeline is back on the caller's call.
+4. `sip_complete_attended_transfer()` sends a REFER with a Replaces header so the caller and the target connect directly. It returns an error if the target has not answered. Both calls close, and the caller's close is reported with reason `"transferred"`. If the far end refuses, the target is dropped and the pipeline is back on the caller's call. With `bridge=True` the transport connects the caller and the target itself instead of sending a REFER, for a far end that does not process REFER with Replaces; the call then behaves like one connected by [`sip_call_transfer()`](#sip_call_transfer), including its time limit and that it outlives the pipeline.
    `sip_cancel_attended_transfer()` drops the target, answered or not, and returns the pipeline to the caller.
 
-Once the pipeline is on the target's call, the only way back to the caller is `sip_cancel_attended_transfer()`. A caller who hangs up ends the call to the target too. Other methods and events, DTMF included, stay with the caller's call. Completing needs a peer that processes REFER, as for `sip_attended_transfer()`.
+Once the pipeline is on the target's call, the only way back to the caller is `sip_cancel_attended_transfer()`. A caller who hangs up ends the call to the target too. Other methods and events, DTMF included, stay with the caller's call. Completing without `bridge=True` needs a peer that processes REFER, as for `sip_attended_transfer()`.
 
 The caller and the target share the bot's one LLM context, and a transcript arrives a second or two after the words were spoken. What the caller says just before the move can reach the context after it and read as the target's words. Mute the user from when the bot announces the move until the move is done, with a user mute strategy on the user aggregator.
 
@@ -432,9 +433,47 @@ The caller and the target share the bot's one LLM context, and a transcript arri
 
 ```python
 await transport.sip_call_transfer(settings) -> str | None
+await transport.sip_end_call_transfer() -> str | None
 ```
 
-Always returns an error; Daily's cloud-mediated transfer has no SIP equivalent. Use `sip_refer()`, `sip_attended_transfer()`, or the steered attended transfer.
+Calls a destination and, when it answers, connects the caller to it. The transport carries the audio between the two calls inside the SIP stack. No REFER is sent and nothing is asked of the far end, so it works on a carrier trunk. The method has Daily's name, settings and return value. From the bridge on, the bot neither hears nor speaks to the caller.
+
+`settings` takes:
+
+- `toEndPoint` (required): a `sip:` URI, or a phone number starting with `+`, which is called through `SIPParams.trunk`.
+- `sessionId`: the call to transfer; defaults to the active call.
+- `callerName`: the name the target sees beside the transport's own address. To show the target who the caller is, send it in `sipHeaders` in the form the target's system reads, such as `P-Asserted-Identity`, `Diversion` or an `X-` header.
+- `sipHeaders`: header names to string values, sent on the call to the target.
+- `returnOnFailure`: `True` keeps the caller's call when the target is not reached, with the bot back in it. By default that call ends.
+
+Daily's `callerId`, `extension` and `waitBeforeExtensionDialSec` are refused.
+
+The method returns once the call to the target is placed, before it answers. While the target rings, the caller hears `SIPParams.hold_mixer`, or a ring tone when none is set. It transfers at once, ahead of audio still queued in the pipeline; to transfer after the bot has finished speaking, push a `SIPCallTransferFrame(settings=...)`. The frame is uninterruptible; set `interruptible = False` on the `TTSSpeakFrame` before it too, so the caller cannot cut that sentence short.
+
+```python
+await task.queue_frames([
+    TTSSpeakFrame("Transferring you now.", interruptible=False),
+    SIPCallTransferFrame(settings={"toEndPoint": "sip:agents@pbx.example.com"}),
+])
+```
+
+The connected call lives in the bot's process and outlives the pipeline, so the process must stay up until it ends:
+
+- Await `wait_for_call_transfers()` (from `pipecat.transports.sip.transport`) after the pipeline has finished. It hangs both parties up on SIGINT, SIGTERM or cancellation; pass `handle_signals=False` in a process that handles those signals itself, such as a web server. The [development runner](/api-reference/server/utilities/runner/guide#sip-transport-sip) awaits it for a SIP bot, and in server mode its shutdown hangs such calls up.
+- A process that exits ends the call, as does a deploy or session limit that stops it. On Pipecat Cloud the session stays occupied for as long as the call lasts.
+- A connected call is two calls in the process. A process that hosts several transports raises the connections' `max_concurrent_calls` to allow for them, or a new caller is refused as busy while transfers are up.
+
+The call ends when either party hangs up, when `sip_end_call_transfer()` is called, at `SIPParams.call_transfer_max_secs` (two hours by default), or through the connection's `rtp_timeout` when a party vanishes without hanging up. `sip_end_call_transfer()` also calls off a transfer whose target still rings. DTMF digits are forwarded between the two calls. Video is not bridged, the target's ringing and announcements before it answers are not passed to the caller, and a REFER received on a connected call is refused.
+
+Which transfer fits which far end:
+
+| The far end                               | Use                                                                                                      |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Processes REFER                           | `sip_refer()`: the far end calls the target; the bot is out at once.                                     |
+| Processes REFER with Replaces             | `sip_attended_transfer()`, or its steered form to speak to the target first.                             |
+| Neither, or unknown (most carrier trunks) | `sip_call_transfer()`, or the steered form completed with `bridge=True`.                                  |
+
+The first two free the bot's process as soon as the transfer is done; the last keeps it for the length of the call.
 
 ### SIPConnection.reject
 
@@ -468,7 +507,7 @@ Three conditions apply. The call must already carry a video stream, dialed with 
 
 ## Notes
 
-- **Transfers**: A transfer that succeeds closes the bot's side of the call. `sip_call_transfer` is not supported.
+- **Transfers**: A transfer that succeeds closes the bot's side of the call. With `sip_call_transfer()` or a bridged attended transfer, the connected call stays up in the bot's process after the pipeline ends; see [sip_call_transfer](#sip_call_transfer).
 - **Trunk mode**: `reg_interval=0` is independent of `SIPParams.trunk`, which only builds `sip:+E164@trunk` URIs from `phoneNumber`. PSTN trunking typically uses both. Neither is the [Daily SIP trunk](/pipecat/telephony/daily-sip-trunk), which delivers inbound calls to a webhook. Treat `on_connected` as the ready signal, since `on_dialin_ready` does not fire.
 - **Channels**: `audio_in_channels` and `audio_out_channels` accept `1` or `2`; any other value raises `ValueError`. The transport converts between them and the channel count of the call's codec, through mono when the sample rate also changes, so two channels stay distinct only when the pipeline and the call share a sample rate.
 - **DTMF**: Received digits that are not keypad entries (`A`-`D`) fire `on_dtmf_event` but produce no `InputDTMFFrame`.
@@ -492,7 +531,7 @@ The names follow `DailyTransport`, so one bot can serve both transports. The dif
 | `on_call_state_updated`         | `transport, state`               | The call state changed: `"ringing"`, `"established"`, or `"closed"`.                                        |
 | `on_dialin_ready`               | `transport, aor`                 | The account registered; `aor` is the registered address-of-record.                                          |
 | `on_dialin_connected`           | `transport, data`                | An inbound call was established.                                                                            |
-| `on_dialin_stopped`             | `transport, data`                | An inbound call ended. `data["reason"]` is `"transferred"` after a transfer.                                |
+| `on_dialin_stopped`             | `transport, data`                | An inbound call ended. `data["reason"]` is `"transferred"` after a transfer, including when the calls were bridged.                                |
 | `on_dialin_error`               | `transport, data`                | An inbound call could not be answered.                                                                      |
 | `on_dialin_warning`             | `transport, data`                | An audio warning on an inbound call.                                                                        |
 | `on_dialout_connected`          | `transport, data`                | An outbound call is ringing at the far end.                                                                 |
@@ -511,6 +550,9 @@ The names follow `DailyTransport`, so one bot can serve both transports. The dif
 | `on_call_quality_stats`         | `transport, stats`               | Final call quality statistics, fired when a call closes.                                                    |
 | `on_attended_transfer_answered` | `transport, data`                | The target of a steered attended transfer answered. `data` has `sessionId`, `sipCallId`, and `destination`. |
 | `on_attended_transfer_failed`   | `transport, data`                | The target did not answer or hung up. `data` adds `errorMsg` to the same keys.                              |
+| `on_call_transfer_initiated`    | `transport, data`                | The target of `sip_call_transfer()` is being called. `data` has `sessionId`, `sipCallId`, and `toEndPoint`. |
+| `on_call_transfer_answered`     | `transport, data`                | The target answered and the two calls are bridged. Same keys.                                               |
+| `on_call_transfer_completed`    | `transport, data`                | The transfer failed or the bridged call ended. `completeStatus` is `"failed"` (with `errorMsg`, and `sipStatusCode` and `sipReasonPhrase` when the target gave them) or `"completed"` (with `endedBy`: `"caller"`, `"target"`, `"time_limit"`, `"application"` or `"shutdown"`). |
 
 Dial event `data` dicts carry `sessionId` and `sipCallId`. Dial-in data adds `sipFrom`, `sipTo`, and `sipHeaders`; dial-out data adds `origin` and `destination`; error and warning data carries `errorMsg`.
 
