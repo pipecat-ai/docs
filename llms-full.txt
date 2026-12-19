@@ -4025,7 +4025,7 @@ await worker.queue_frames([
 
 #### Adding a message silently
 
-All three frames take a `run_llm` argument that controls whether the change also prompts a bot response. Pass `run_llm=True` to respond; the default (`None`, which behaves like `False`) updates the context silently. This is useful when you collect information in the background and don't want the bot to react every time:
+All three frames take a `run_llm` argument that controls whether the change also prompts a bot response. Pass `run_llm=True` to respond; the default (`None`, which behaves like `False`) updates the context silently. When a frame that reaches the assistant aggregator asks for a run, the aggregator applies the change at once and runs the LLM after the bot stops speaking, leaving the run to the user's turn while the user is speaking. This is useful when you collect information in the background and don't want the bot to react every time:
 
 ```python
 # Add a message to context without triggering a bot response
@@ -67567,7 +67567,7 @@ Runs a one-off request outside the conversation, for example to describe a video
 
 ## Notes
 
-- **Realtime mode**: With `audio_input=True`, the service announces itself as a realtime service, which switches the user aggregator into realtime mode. It answers each spoken turn after any turn still running.
+- **Audio input mode**: With `audio_input=True`, the service announces itself as an audio-input service (`LLMServiceKind.AUDIO_INPUT`), not a realtime one. The user aggregator allows for the user's transcript arriving after the turn ends, and handles an `LLMMessagesAppendFrame` as in a cascade pipeline: it adds the messages to the context when the frame arrives and, with `run_llm=True`, runs the LLM at once. The service answers each spoken turn after any turn still running.
 - **Interruptions**: If the user interrupts a turn before Omni has transcribed it, the speech is answered together with the user's next utterance.
 - **Context frames**: Context frames that need an answer, such as tool results and typed user input, start a completion in both modes, so an `LLMRunFrame` greeting works either way.
 - **Reasoning content**: Reasoning is emitted as `LLMThought*Frame` objects and is not sent to TTS, as for [`NvidiaLLMService`](/api-reference/server/services/llm/nvidia#notes).
@@ -112373,7 +112373,7 @@ Realtime mode adapts the pair's behavior in three ways:
 
 1. **Context writes are decoupled from `UserStoppedSpeakingFrame`.** Instead, the assistant response start triggers the user message write. This keeps the context correct even when the realtime service provides no turn frames and local turn detection (VAD) is disabled.
 2. **`UserStoppedSpeakingFrame` can fire without waiting for transcripts.** When local turn detection drives the conversation, this frame triggers the assistant response — letting it fire earlier reduces latency. The pair flips `wait_for_transcript=False` on the [stop strategies](/api-reference/server/utilities/turn-management/user-turn-strategies#stop-strategies) that support it.
-3. **Appended messages go straight to the realtime service.** An `LLMMessagesAppendFrame` queued ahead of the user aggregator, such as an RTVI `send-text` message, passes through it to the realtime service. Services that support it take the messages into their session as the frame passes, so the model has them straight away. The assistant aggregator then adds them to the context and decides when the model answers them, waiting for the bot and the user to stop talking.
+3. **Appended and edited messages go straight to the realtime service.** An `LLMMessagesAppendFrame`, `LLMMessagesUpdateFrame`, or `LLMMessagesTransformFrame` queued ahead of the user aggregator, such as an RTVI `send-text` message, passes through it to the realtime service. Services that support it take the messages into their session as the frame passes, so the model has them straight away. The assistant aggregator then adds them to the context and decides when the model answers them, waiting for the bot and the user to stop talking.
 
 Separately from realtime mode, services that propose turn boundaries from server-side VAD (OpenAI Realtime, Azure Realtime, Grok, Inworld) replace the default turn strategies with `ExternalUserTurnStrategies`, which resolve those proposals into `UserStartedSpeakingFrame` / `UserStoppedSpeakingFrame` and drive `on_user_turn_started` / `on_user_turn_stopped`. Services that propose nothing, either because they never do (Gemini Live, Nova Sonic, Ultravox) or because server-side turn detection was disabled at runtime (e.g. OpenAI Realtime with `turn_detection=False`), keep the defaults so locally-driven turn detection (e.g. local VAD) can fire the events. Passing custom `user_turn_strategies` opts out of this swap, unless `UserTurnStrategiesParams` extends a list.
 
@@ -114627,7 +114627,10 @@ The fundamental text container. Emitted by LLM services, consumed by context agg
   (default `None`): when set, tells the TTS service to skip this text -
   `includes_inter_frame_spaces` (default `False`): indicates whether
   leading/trailing spaces are already included - `append_to_context` (default
-  `True`): whether this text should be appended to the LLM context
+  `True`): whether this text should be appended to the LLM context -
+  `llm_provider_item_id` (default `None`): the id of the item in the LLM
+  provider's conversation this text is from, set by a realtime LLM service on
+  the user transcripts and reply text it pushes
 </Note>
 
 ### LLMTextFrame
@@ -116147,12 +116150,49 @@ Inherits from `ServiceMetadataFrame`.
 
 ### LLMServiceMetadataFrame
 
-Broadcast in both directions at pipeline start by an LLM service. Processors on either side, notably `LLMContextAggregatorPair`, read `is_realtime_service` to tell whether a realtime (speech-to-speech) service is in the pipeline and configure themselves accordingly. See [Realtime (Speech-to-Speech) Services](/api-reference/server/utilities/turn-management/external-turn-management#realtime-speech-to-speech-services).
+Broadcast in both directions at pipeline start by an LLM service. Processors on either side, notably `LLMContextAggregatorPair`, read `kind` to tell whether a realtime (speech-to-speech) or audio-input service is in the pipeline and configure themselves accordingly. See [Realtime (Speech-to-Speech) Services](/api-reference/server/utilities/turn-management/external-turn-management#realtime-speech-to-speech-services).
 
 Inherits from `ServiceMetadataFrame`.
 
-<ParamField path="is_realtime_service" type="bool" default="False">
-  Whether the broadcasting service is a realtime (speech-to-speech) LLM service.
+<ParamField path="kind" type="LLMServiceKind" default="LLMServiceKind.CASCADE">
+  The kind of the broadcasting service: `CASCADE` (a text LLM), `AUDIO_INPUT`
+  (an LLM that hears the user's audio itself in place of an STT service and
+  answers in text), or `REALTIME` (a speech-to-speech service). Keyword-only.
+  `LLMServiceKind` has boolean properties for what a kind implies:
+  `answers_user_turns_on_its_own`, `user_transcript_can_arrive_after_turn_end`,
+  `keeps_own_conversation_history`, and `answers_in_audio`.
+</ParamField>
+
+<ParamField
+  path="is_realtime_service"
+  type="InitVar[bool]"
+  default="False"
+  deprecated
+>
+  _Deprecated since 1.20.0, removed in 2.0.0._ Use `kind` instead:
+  `LLMServiceKind.REALTIME`, or a property of the kind such as
+  `kind.keeps_own_conversation_history`.
+</ParamField>
+
+### LLMContextRealtimeAttachFrame
+
+Gives a realtime LLM service the `LLMContext` ahead of its first `LLMContextFrame`, without starting its session. `LLMUserAggregator` pushes it each time a realtime service announces itself with an `LLMServiceMetadataFrame`, so the service can work out a context edit, such as an `LLMMessagesUpdateFrame`, that reaches it before then.
+
+<ParamField path="context" type="LLMContext" required>
+  The LLM context.
+</ParamField>
+
+### LLMContextRealtimeMessageWrittenFrame
+
+Pushed towards a realtime LLM service by `LLMUserAggregator` and `LLMAssistantAggregator` each time they write a message to the context from text that carries a `TextFrame.llm_provider_item_id`. It tells the service which items of its provider's conversation the message was written from, so it can find them when an `LLMMessagesUpdateFrame` or `LLMMessagesTransformFrame` removes the message or inserts after it.
+
+<ParamField path="message" type="LLMContextMessage" required>
+  The message, the same object the context holds.
+</ParamField>
+
+<ParamField path="provider_item_ids" type="list[str]" required>
+  The ids of the provider's items the message was written from, in the order
+  their text arrived.
 </ParamField>
 
 ## RTVI
