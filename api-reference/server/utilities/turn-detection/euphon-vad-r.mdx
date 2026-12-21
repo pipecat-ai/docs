@@ -1,0 +1,151 @@
+---
+title: "Euphon VAD-R"
+description: "EuphonVADR: local VAD, end-of-turn, interruption, and backchannel detection from one small audio model, with no API key or transcript"
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="TetiAI"
+  maintainerUrl="https://github.com/TetiAI"
+  repo="https://github.com/TetiAI/pipecat-euphon-vad-r"
+/>
+
+## Overview
+
+`EuphonVADR` runs [Euphon VAD-R](https://huggingface.co/tetiai/euphon-vad-r), a
+6.5M-parameter streaming model, on the CPU and provides the VAD analyzer and the
+user turn strategies of a pipeline. It decides when the user's turn starts and
+ends, ignores short listener responses ("yes", "mm-hm") while the bot speaks,
+and reports when a short reaction from the bot would fit.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/TetiAI/pipecat-euphon-vad-r"
+  >
+    Source code, example bot, and changelog
+  </Card>
+  <Card
+    title="Model Card"
+    icon="cube"
+    href="https://huggingface.co/tetiai/euphon-vad-r"
+  >
+    Weights (Apache-2.0), evaluation, and limitations
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-euphon-vad-r
+```
+
+## Prerequisites
+
+No account or API key. The model downloads from Hugging Face the first time.
+
+- **16 kHz input audio**, Pipecat's default `audio_in_sample_rate`. The bot's
+  audio can have any sample rate.
+- **Echo cancellation** on the user's side, which browsers and phones apply by
+  default.
+
+## Configuration
+
+```python
+from pipecat_euphon_vad_r import EuphonEventFrame, EuphonVADR
+```
+
+### EuphonVADR
+
+Create one per conversation. All the conversations of a process share one copy
+of the model.
+
+<ParamField path="model_path" type="str | Path | None" default="None">
+  Local ONNX file. `None` uses `tetiai/euphon-vad-r` from Hugging Face.
+</ParamField>
+
+<ParamField path="variant" type="str" default='"int8"'>
+  Model to download: `"int8"` or `"fp32"`.
+</ParamField>
+
+<ParamField path="options" type="dict[str, Any] | None" default="None">
+  Decision settings that replace the calibrated ones stored in the model, such
+  as `eot_min_silence_ms`, `eot_threshold`, and `reaction_rate` (`"off"`,
+  `"low"`, `"medium"`, or `"high"`). The [model
+  card](https://huggingface.co/tetiai/euphon-vad-r#responsiveness) lists
+  measured combinations.
+</ParamField>
+
+## Usage
+
+Use the three pieces together. `agent_audio()` goes right after
+`transport.output()`, so that the model hears the bot:
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+
+from pipecat_euphon_vad_r import EuphonVADR
+
+euphon = EuphonVADR()
+
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+    context,
+    user_params=LLMUserAggregatorParams(
+        vad_analyzer=euphon.vad_analyzer(),
+        user_turn_strategies=euphon.user_turn_strategies(),
+    ),
+)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        transport.output(),
+        euphon.agent_audio(),
+        assistant_aggregator,
+    ]
+)
+```
+
+## Frames
+
+Pushed downstream by the user aggregator:
+
+| Frame              | Fields                                              | Effect                                                                                                                                                                                                                                        |
+| ------------------ | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EuphonEventFrame` | `event: str`, `time: float`, `data: dict[str, Any]` | Reports an event of the model, such as `"end_of_turn"`, `"barge_in"`, `"user_backchannel"`, or `"backchannel"` (a short reaction from the bot fits here). The [model card](https://huggingface.co/tetiai/euphon-vad-r#events) lists them all. |
+
+## Methods
+
+| Method                                           | Description                                                                                                                                                                       |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vad_analyzer(params=None)`                      | Returns the VAD analyzer. It runs the model, so the other pieces need it.                                                                                                         |
+| `user_turn_strategies(wait_for_transcript=True)` | Returns the `UserTurnStrategies`. `wait_for_transcript` is the one of [`TurnAnalyzerUserTurnStopStrategy`](/api-reference/server/utilities/turn-management/user-turn-strategies). |
+| `agent_audio()`                                  | Returns the processor that passes the bot's audio to the model.                                                                                                                   |
+
+## Compatibility
+
+Tested with Pipecat v1.16.0 and v1.19.0 on Python 3.12. See the
+[changelog](https://github.com/TetiAI/pipecat-euphon-vad-r/blob/main/CHANGELOG.md)
+for the latest version.
+
+## Notes
+
+- **Without `agent_audio()`**: Any speech from the user interrupts the bot, and
+  a warning is logged.
+- **Interruptions**: On held-out real calls, 71% of real interruptions are
+  caught while the bot is speaking, and 12% of short responses stop it. Speech
+  that goes on after the bot stops always starts a turn.
+- **Reactions**: The package only reports the `backchannel` event. Playing a
+  sound is up to your bot.
