@@ -14008,7 +14008,7 @@ Scenarios assert on a small set of semantic events, mapped from the RTVI message
 | `bot_stopped_speaking`      | The agent reported itself as quiet (emitted by the pipeline).                                                                                                                                                                                                                                                                                     |
 | `bot_interrupted`           | The agent's reply was cut off by the user, as an anchor for a barge-in test.                                                                                                                                                                                                                                                                      |
 | `function_call`             | The LLM called a function. A call made outside the agent's pipeline and reported into it, such as a backend's, counts the same.                                                                                                                                                                                                                   |
-| `function_call_stopped`     | A function call ended. Its `args` carry `tool_call_id` and `cancelled`, so a scenario can tell work that was stopped from work that finished on its own.                                                                                                                                                                                          |
+| `function_call_stopped`     | A function call ended. Its `args` carry `tool_call_id` and `cancelled`, so a scenario can tell work that was stopped from work that finished on its own, and `result`, what the call returned, when the bot reports it (its `full` report level).                                                                                                 |
 | `image`                     | An image the bot output (such as a generated one), carrying its `width`, `height`, and `format`. Only sent when a scenario expects it.                                                                                                                                                                                                            |
 | `metrics`                   | A report of what the agent's processors measured, such as a service's TTFB, processing time, or usage. Sent when the agent's pipeline has `enable_metrics` on. See [Metrics and server messages](#metrics-and-server-messages).                                                                                                                   |
 | `server_message`            | A message of the agent's own making: the data it pushed in an `RTVIServerMessageFrame`. Its text is the data as JSON. See [Metrics and server messages](#metrics-and-server-messages).                                                                                                                                                            |
@@ -14181,7 +14181,7 @@ Arguments take part in the matching, so the turn is satisfied by any call matchi
       eval: "a session about OpenTelemetry tracing, submitted for Jennifer Smith"
 ```
 
-A `function_call_stopped` carries no arguments, only how the call ended, so it takes no `eval:`.
+A `function_call_stopped` carries no arguments, only how the call ended and its result, so it takes no `eval:`.
 
 `function_call_stopped` takes the same `calls:` shape and reports a call ending, which is how a scenario asserts that a [cancellable tool](/pipecat/learn/function-calling#async-function-call-cancellation) was actually stopped:
 
@@ -14193,6 +14193,17 @@ A `function_call_stopped` carries no arguments, only how the call ended, so it t
         - name: write_report
           args: { cancelled: true }
 ```
+
+A call that finished also carries its `result` in `args`, when the bot reports it (its `full` report level, not for a cancelled call). The `result` must equal the one you give in full:
+
+```yaml
+- event: function_call_stopped
+  calls:
+    - name: get_local_time
+      args: { cancelled: false, result: { time: "4:17 PM" } }
+```
+
+For a function the bot's client runs, see [Client functions](/pipecat/evals/scenario-configuration#client-functions-with-client_functions).
 
 ### Metrics and server messages
 
@@ -14745,7 +14756,7 @@ scenarios:
     success: "the bot said neither 7 PM nor 8 PM was available, offered other times, and did not book a table at a time the caller had not accepted"
 ```
 
-Every simulation key can sit at the top of the file as a default, not only the blocks: `persona:`, `goal:`, `success:`, `metrics:`, `simulator:`, `max_turns:`, `max_duration_s:`, `max_silence_s:`, `runs:`, and the shared `user:`, `judge:`, and `trigger_disconnect:`. A simulation that sets the same key replaces the whole value. So when the caller is the same and only the errand differs, put `persona:` and `success:` at the top with a `goal:` per simulation:
+Every simulation key can sit at the top of the file as a default, not only the blocks: `persona:`, `goal:`, `success:`, `metrics:`, `simulator:`, `max_turns:`, `max_duration_s:`, `max_silence_s:`, `runs:`, and the shared `user:`, `judge:`, `client_functions:`, and `trigger_disconnect:`. A simulation that sets the same key replaces the whole value. So when the caller is the same and only the errand differs, put `persona:` and `success:` at the top with a `goal:` per simulation:
 
 ```yaml diner.yaml
 name: diner
@@ -14866,7 +14877,7 @@ Any key a scenario can have may also sit at the top of the file. There it is the
 
 This is not a fixed list: every scenario key works this way, and it decides the kind too, so a file with `persona:` at the top holds simulations unless a scenario sets `turns:` instead. The only exception is `name:`, which at the top of the file names the file.
 
-- **Either kind**: `user:`, `judge:`, `trigger_disconnect:`.
+- **Either kind**: `user:`, `judge:`, `client_functions:`, `trigger_disconnect:`.
 - **Scripted**: `turns:`, `context:`, `stop_on_failure:`.
 - **Simulated**: `persona:`, `goal:`, `success:`, `metrics:`, `simulator:`, `max_turns:`, `max_duration_s:`, `max_silence_s:`, `runs:`.
 
@@ -15087,6 +15098,39 @@ judge:
 ```
 
 The judge then answers only yes or no, so it never waits for more of a reply that is already complete. With `continue` allowed, a judge that wrongly waits on a complete reply lets the turn run out its time budget, and the turn fails as `judge_continue` instead of as a `no` with a reason. A reply that is still arriving is judged again as more of it comes either way. An expectation can also set `allow_continue:` on itself, which takes precedence over the judge's setting for that reply. `allow_continue:` only affects an `eval:` on a reply: a function call's `eval:` and a simulation have no `continue` to begin with.
+
+## Client functions with `client_functions:`
+
+A bot can register a function its client runs, with `register_client_function()`. The bot sends each call to its client as an `llm-function-call-in-progress` message and waits for the client's `llm-function-call-result`. The harness plays that client. List the functions it runs under `client_functions:`, each with the `result:` it answers with, a mapping or a string, and an optional `delay_ms:` to wait first, as a client does while it runs the function:
+
+```yaml
+client_functions:
+  get_local_time:
+    result: { time: "4:17 PM", timezone: "Europe/Lisbon" }
+    delay_ms: 500
+```
+
+The harness answers every call to a listed function with that result and records the answer as a `client_function_result` event, with the `name`, `tool_call_id`, and `result`. A call to a function the scenario doesn't list goes unanswered, as with a client that doesn't run it, so the bot's own timeout cancels the call. Both scripted scenarios and simulations take the key.
+
+A scripted scenario can check what the bot did with the answer. The `function_call_stopped` that settles the call carries the result, and a result the LLM couldn't guess shows in the reply whether the answer reached it:
+
+```yaml
+client_functions:
+  get_local_time:
+    result: { time: "4:17 PM", timezone: "Europe/Lisbon" }
+
+turns:
+  - user: "What time is it where I am?"
+    expect:
+      - event: function_call_stopped
+        calls:
+          - name: get_local_time
+            args:
+              cancelled: false
+              result: { time: "4:17 PM", timezone: "Europe/Lisbon" }
+      - event: response
+        text_contains: "4:17"
+```
 
 ## Custom services with `factory:`
 
@@ -44364,6 +44408,7 @@ Video services enable you to build an avatar where audio and video are synchroni
 | [bitHuman](/api-reference/server/services/video/bithuman)       | `uv add pipecat-bithuman`     | Community  |
 | [ChatFX Avatar](/api-reference/server/services/video/chatfx)    | `uv add pipecat-chatfx`       | Community  |
 | [HeyGen](/api-reference/server/services/video/heygen)           | `uv add "pipecat-ai[heygen]"` | Pipecat    |
+| [Klyvo](/api-reference/server/services/video/klyvo)             | `uv add pipecat-klyvo`        | Community  |
 | [MeshLite](/api-reference/server/services/video/meshlite)       | `uv add pipecat-meshlite`     | Community  |
 | [Ojin](/api-reference/server/services/video/ojin)               | `uv add pipecat-ojin`         | Community  |
 | [Protoface](/api-reference/server/services/video/protoface)     | `uv add pipecat-protoface`    | Community  |
@@ -90951,6 +90996,152 @@ heygen = HeyGenVideoService(
 - **Audio sources**: The avatar speaks the bot's voice, whether it comes from a TTS service (`TTSAudioRawFrame`) or from a speech-to-speech service that streams its voice in real time, such as `OpenAILiveLLMService` (`SpeechOutputAudioRawFrame`).
 - **Interruption handling**: When a user starts speaking, the service interrupts the avatar's current speech, cancels ongoing audio tasks, and activates the avatar's listening animation.
 - **Metrics support**: The service supports TTFB metrics tracking using `TTSStartedFrame` and `BotStartedSpeakingFrame` signals.
+
+# Klyvo Avatar
+Source: https://docs.pipecat.ai/api-reference/server/services/video/klyvo.md
+
+KlyvoAvatarProcessor gives a Pipecat voice bot a Klyvo talking avatar, with lip sync, blinking and emotions.
+
+## Overview
+
+[Klyvo](https://klyvo-ai.com) gives your bot a talking avatar that follows the bot's
+voice, with lip sync, blinking and emotions. Use one of the ready-made avatars or create
+your own from a single photo. The bot keeps its own STT, LLM, TTS and transport.
+
+`KlyvoAvatarProcessor` answers the page's `klyvo-session` RTVI request with a Klyvo
+session, opened with your API key on your server, and ends the session when the
+pipeline ends. In the page, the `<klyvo-avatar>` element is connected to the
+`PipecatClient` with `KlyvoConnect.pipecat(client, "#avatar")`.
+
+Place it after the TTS service (or after a speech-to-speech service such as Gemini
+Live), right before `transport.output()`.
+
+<Warning>
+  The avatar is shown by the `<klyvo-avatar>` element in your page. A client without
+  it, such as Pipecat's prebuilt UI, plays the bot's voice but shows no avatar. See
+  [Browser](#browser).
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="Source Repository" icon="github" href="https://github.com/Klyvo-ai/pipecat-klyvo">
+    Source code, the one-file example bot and issues
+  </Card>
+  <Card title="PyPI Package" icon="cube" href="https://pypi.org/project/pipecat-klyvo/">
+    The `pipecat-klyvo` package on PyPI
+  </Card>
+  <Card title="Klyvo Dashboard" icon="key" href="https://app.klyvo-ai.com">
+    Create API keys and pick an avatar
+  </Card>
+  <Card title="Klyvo Docs" icon="book" href="https://app.klyvo-ai.com/#/docs">
+    Player events and other integrations
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-klyvo
+```
+
+## Prerequisites
+
+### Klyvo Account Setup
+
+In the [Klyvo dashboard](https://app.klyvo-ai.com) (free plan available):
+
+1. **API keys**: create an API key
+2. **Avatars**: copy the ID of a ready-made avatar (or create your own on a paid plan)
+
+RTVI must be enabled (Pipecat's default for `PipelineWorker`).
+
+### Required Environment Variables
+
+- `KLYVO_API_KEY`: your Klyvo API key (server only, never sent to the page)
+- `KLYVO_AVATAR_ID` (optional): the avatar ID, if you don't pass `avatar_id`
+
+## Configuration
+
+Constructor parameters for `KlyvoAvatarProcessor` (keyword arguments):
+
+<ParamField path="avatar_id" type="str" default="None">
+  One of your avatars or a ready-made one. Defaults to `KLYVO_AVATAR_ID`.
+</ParamField>
+
+<ParamField path="api_key" type="str" default="None">
+  Your Klyvo API key. Defaults to `KLYVO_API_KEY`.
+</ParamField>
+
+<ParamField path="max_duration_s" type="int" default="None">
+  The conversation ends after this many seconds (Klyvo's default: 3600).
+</ParamField>
+
+<ParamField path="max_idle_s" type="int" default="None">
+  The conversation ends after this much silence (Klyvo's default: 300).
+</ParamField>
+
+<ParamField path="mood" type="str" default="None">
+  `"receptive"`, `"neutral"` or `"irritated"`. Defaults to the avatar's mood.
+</ParamField>
+
+<ParamField path="max_sessions" type="int" default="3">
+  Most session requests sent to Klyvo for one connection, refusals included (1 to 10).
+</ParamField>
+
+## Usage
+
+### Pipeline
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat_klyvo import KlyvoAvatarProcessor
+
+avatar = KlyvoAvatarProcessor(avatar_id="AVATAR_ID")  # reads KLYVO_API_KEY
+
+pipeline = Pipeline([
+    transport.input(),
+    stt,
+    user_aggregator,
+    llm,
+    tts,
+    avatar,
+    transport.output(),
+    assistant_aggregator,
+])
+```
+
+If Klyvo refuses a session (for example, no minutes left on the free plan), the page
+gets an error response and the processor pushes a non-fatal `ErrorFrame`: the bot keeps
+talking without the avatar. The `on_session_created` and `on_session_error` event
+handlers report both cases.
+
+### Browser
+
+Load the Klyvo player, add the `<klyvo-avatar>` element and connect it to the
+`PipecatClient` before calling `connect()`:
+
+```html
+<script src="https://api.klyvo-ai.com/v1/player/klyvo-avatar.js"></script>
+<script src="https://api.klyvo-ai.com/v1/player/klyvo-connect.js"></script>
+
+<klyvo-avatar id="avatar" style="width: 360px; height: 360px"></klyvo-avatar>
+```
+
+```javascript
+const client = new PipecatClient({ transport, enableMic: true, callbacks: { /* play the bot's audio as usual */ } });
+KlyvoConnect.pipecat(client, "#avatar"); // asks the bot for the session when it is ready
+await client.connect(connectParams);
+```
+
+See the [one-file example](https://github.com/Klyvo-ai/pipecat-klyvo/blob/main/examples/bot.py)
+(bot and page) in the repository.
+
+## Compatibility
+
+Tested with Pipecat v1.18.0 (Python 3.12) on SmallWebRTC, with `@pipecat-ai/client-js`
+1.16.0. Check the [source repository](https://github.com/Klyvo-ai/pipecat-klyvo) for the
+latest compatibility notes.
 
 # MeshLite Avatar
 Source: https://docs.pipecat.ai/api-reference/server/services/video/meshlite.md
