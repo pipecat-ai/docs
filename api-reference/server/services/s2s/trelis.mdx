@@ -1,0 +1,195 @@
+---
+title: "Trelis Voice Agent"
+sidebarTitle: "Trelis"
+description: "TrelisRealtimeLLMService connects Pipecat to the Trelis speech-to-speech voice agent with tool calling and barge-in."
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="Trelis"
+  maintainerUrl="https://github.com/TrelisResearch"
+  repo="https://github.com/TrelisResearch/trelis-sdk"
+/>
+
+## Overview
+
+`TrelisRealtimeLLMService` connects a Pipecat pipeline to Trelis's unified speech-to-speech voice agent (`cascade`, English-only preview, `$0.90/hr` connected) over a single WebSocket (`wss://api.trelis.com/v1/duplex/speech`). The service listens, detects caller turns, replies with speech, runs registered tools, and stops playback when the caller interrupts, replacing separate STT, LLM, TTS, VAD, and turn-detection services.
+
+<Note>
+  `cascade` is an English-only preview service. Check the [Trelis Voice Agent
+  guide](https://trelis.com/api/voice-agent/) and [live rate
+  card](https://api.trelis.com/v1/pricing) for current voices, terms, and
+  pricing.
+</Note>
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis"
+  >
+    Source code, examples, and issue tracker for `pipecat-trelis`
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-trelis/"
+  >
+    The `pipecat-trelis` package on PyPI
+  </Card>
+  <Card
+    title="Voice Agent Guide"
+    icon="book"
+    href="https://trelis.com/api/voice-agent/"
+  >
+    Voice presets, protocol behavior, and pricing
+  </Card>
+  <Card title="API Keys" icon="key" href="https://console.trelis.com">
+    Create an API key with instant no-card sandbox credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+Install the community-maintained package from PyPI:
+
+```bash
+uv add pipecat-trelis
+```
+
+## Prerequisites
+
+1. Create an account at [console.trelis.com](https://console.trelis.com) to receive instant no-card sandbox credits.
+2. Generate an API key (`tk_live_...`) and review the [live rate card](https://api.trelis.com/v1/pricing).
+
+### Required Environment Variables
+
+- `TRELIS_API_KEY`: Your Trelis API key for authenticating realtime voice agent sessions.
+
+## Configuration
+
+```python
+from pipecat_trelis import (
+    TrelisRealtimeLLMService,
+    TrelisRealtimeLLMSettings,
+    TrelisVoiceAgentError,
+)
+```
+
+### TrelisRealtimeLLMService
+
+<ParamField path="api_key" type="str | None" default="None">
+  Trelis API key. When `None`, reads the `TRELIS_API_KEY` environment variable.
+  Raises `TrelisVoiceAgentError` when opening a call if neither is set.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="https://api.trelis.com">
+  Trelis API root URL.
+</ParamField>
+
+<ParamField path="greeting" type="str | None" default="None">
+  Optional opening line the agent speaks as soon as the call starts. Without a
+  greeting, the agent waits for the caller unless the initial context ends with
+  a user message.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="TrelisRealtimeLLMSettings | None"
+  default="None"
+>
+  Session settings (`model`, `system_instruction`, `voice`, and `language`).
+  Fixed once the call starts. See [Settings](#settings).
+</ParamField>
+
+Additional keyword arguments are forwarded to Pipecat's `LLMService`.
+
+### Settings
+
+Passed via `settings=TrelisRealtimeLLMService.Settings(...)` (or `TrelisRealtimeLLMSettings(...)`). Settings, instructions, and tools are locked when the call opens.
+
+| Parameter            | Type                      | Default     | Description                                                                   |
+| -------------------- | ------------------------- | ----------- | ----------------------------------------------------------------------------- |
+| `model`              | `str`                     | `"cascade"` | Voice agent model ID (`"cascade"`, English-only preview).                     |
+| `system_instruction` | `str \| None`             | `None`      | System instructions for the agent. Combined with any leading system message.  |
+| `voice`              | `str \| None`             | `None`      | Output voice preset (for example `"maya"` or `"aoife"`). `None` uses default. |
+| `language`           | `Language \| str \| None` | `"en"`      | Session language code (`"en"` for the English-only `cascade` preview).        |
+
+## Usage
+
+Connect `TrelisRealtimeLLMService` with tool calling and a greeting in a Pipecat pipeline:
+
+```python
+import os
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import LLMRunFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+)
+from pipecat.services.llm_service import FunctionCallParams
+from pipecat.workers.runner import WorkerRunner
+from pipecat_trelis import TrelisRealtimeLLMService
+
+
+async def find_order(params: FunctionCallParams):
+    await params.result_callback({"status": "shipped", "arrives": "Thursday"})
+
+
+async def run_agent(transport):
+    agent = TrelisRealtimeLLMService(
+        api_key=os.getenv("TRELIS_API_KEY"),
+        greeting="Hello, how can I help with your order today?",
+        settings=TrelisRealtimeLLMService.Settings(
+            system_instruction="You answer questions about orders. Be brief.",
+            voice="maya",
+        ),
+    )
+    agent.register_function("find_order", find_order)
+
+    order_tool = FunctionSchema(
+        name="find_order",
+        description="Look up an order by ID.",
+        properties={"order_id": {"type": "string"}},
+        required=["order_id"],
+    )
+    context = LLMContext(tools=ToolsSchema(standard_tools=[order_tool]))
+    aggregators = LLMContextAggregatorPair(context)
+    worker = PipelineWorker(
+        Pipeline(
+            [
+                transport.input(),
+                aggregators.user(),
+                agent,
+                transport.output(),
+                aggregators.assistant(),
+            ]
+        )
+    )
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        await worker.queue_frame(LLMRunFrame())
+
+    runner = WorkerRunner()
+    await runner.add_workers(worker)
+    await runner.run()
+```
+
+## Notes
+
+- **No local VAD**: The server handles speech detection, turn-taking, and barge-in, so configure no local VAD analyzer in the pipeline.
+- **Echo cancellation required**: The caller's transport or device must cancel echo so the agent does not hear its own output and interrupt itself.
+- **Prompting after call start**: Queue `LLMMessagesAppendFrame` with `run_llm=True` to trigger speech mid-call. `TTSSpeakFrame` has no effect.
+- **Fixed session configuration**: Instructions, voice, and tools are fixed once the first `LLMContextFrame` starts the call.
+- **Tool limits**: Each tool call has 30 seconds to return a single final result, and tool output past 32,768 characters is truncated.
+- **Connection errors**: If all capacity is busy, the plugin retries three times and then reports an error with code `backend_unavailable`. A dropped call ends with `TrelisVoiceAgentError` and does not automatically reconnect.
+
+## Compatibility
+
+Requires Python 3.11+ and `pipecat-ai >= 1.17.0, < 2` (verified on Pipecat `1.19.0`). Check the [source repository](https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis) for changelog and release notes.
