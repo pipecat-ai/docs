@@ -1,0 +1,235 @@
+---
+title: "Telegram Transport"
+sidebarTitle: "Telegram"
+description: "TelegramCallTransport connects a Pipecat pipeline to a Telegram private call that the bot makes or answers."
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="de-don"
+  maintainerUrl="https://github.com/de-don"
+  repo="https://github.com/de-don/pipecat-telegram"
+/>
+
+## Overview
+
+`TelegramCallTransport` connects a pipeline to a Telegram private call: the bot rings a person, or answers when they call. The bot's side is a Telegram user account, because the Telegram Bot API has no calls. Audio goes through [py-tgcalls](https://github.com/pytgcalls/pytgcalls), login and signaling through [Telethon](https://github.com/LonamiWebs/Telethon).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/de-don/pipecat-telegram"
+  >
+    Source code, documentation, and issues
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-telegram/"
+  >
+    The `pipecat-telegram` package on PyPI
+  </Card>
+  <Card
+    title="Example Bot"
+    icon="play"
+    href="https://github.com/de-don/pipecat-telegram/blob/main/examples/bot.py"
+  >
+    A voice bot that calls, answers, and hangs up
+  </Card>
+  <Card title="Telegram API" icon="key" href="https://my.telegram.org">
+    Create an API id and hash
+  </Card>
+</CardGroup>
+
+## Installation
+
+```bash
+uv add pipecat-telegram
+```
+
+## Prerequisites
+
+### Telegram Account Setup
+
+You need:
+
+1. **A Telegram account for the bot**, separate from the account of the person it talks to
+2. **An API id and hash** for that account, from [my.telegram.org](https://my.telegram.org)
+3. **The numeric user id** of the person the bot talks to, which the [example bot](https://github.com/de-don/pipecat-telegram#run-the-example) prints for a username
+
+<Warning>
+  Telegram may limit or ban accounts used for automation. Use an account you can
+  afford to lose, and call only people who expect it.
+</Warning>
+
+### Required Environment Variables
+
+The transport reads no environment variables. The samples on this page use:
+
+- `TELEGRAM_API_ID`: API id of the bot's account
+- `TELEGRAM_API_HASH`: API hash of the bot's account
+- `TELEGRAM_USER_ID`: Numeric id of the person the bot talks to
+
+## Configuration
+
+```python
+from pipecat_telegram import TelegramCallTransport, TelegramLine, TelegramParams
+```
+
+### TelegramLine
+
+The line to one Telegram user. Create one before `calls.start()` and use it for every call.
+
+<ParamField path="calls" type="PyTgCalls" required>
+  The py-tgcalls client of the bot's account.
+</ParamField>
+
+<ParamField path="allowed_user_id" type="int" required>
+  Numeric id of the only user the bot calls and answers. Calls from anybody else
+  are ignored.
+</ParamField>
+
+### TelegramCallTransport
+
+One call. It starts and ends with the pipeline, and a transport cannot be used twice.
+
+<ParamField path="line" type="TelegramLine" required>
+  The line to the user.
+</ParamField>
+
+<ParamField path="ring" type="bool" required>
+  `True` to ring the user, `False` to answer after `line.wait_for_call()`.
+</ParamField>
+
+<ParamField path="params" type="TransportParams | None" default="None">
+  Audio settings. Fields that are not set take the defaults of `TelegramParams`.
+</ParamField>
+
+<ParamField path="max_call_secs" type="float" default="1200">
+  Longest duration of a call in seconds, after which the bot hangs up.
+</ParamField>
+
+<ParamField path="name" type="str | None" default="None">
+  Optional name for the transport.
+</ParamField>
+
+<ParamField path="input_name" type="str | None" default="None">
+  Optional name for the input processor.
+</ParamField>
+
+<ParamField path="output_name" type="str | None" default="None">
+  Optional name for the output processor.
+</ParamField>
+
+### TelegramParams
+
+`TelegramParams` extends [`TransportParams`](/api-reference/server/services/transport/transport-params) with these defaults:
+
+| Parameter                    | Type             | Default | Description                                                |
+| ---------------------------- | ---------------- | ------- | ---------------------------------------------------------- |
+| `audio_in_enabled`           | `bool`           | `True`  | Whether the bot hears the user.                            |
+| `audio_out_enabled`          | `bool`           | `True`  | Whether the user hears the bot.                            |
+| `audio_out_10ms_chunks`      | `int`            | `2`     | Number of 10 ms chunks per output buffer.                  |
+| `audio_out_end_silence_secs` | `int`            | `1`     | Seconds of silence sent after an `EndFrame`.               |
+| `audio_out_sample_rate`      | `Literal[48000]` | `48000` | Output sample rate in Hz. Other values raise an error.     |
+| `audio_out_channels`         | `Literal[1]`     | `1`     | Number of output channels. Other values raise an error.    |
+| `audio_out_destinations`     | `list[str]`      | `[]`    | Not supported by a call. A non-empty list raises an error. |
+
+## Usage
+
+### Calling a User
+
+The first run asks for the login of the bot's account and keeps it in a session file:
+
+```python
+import asyncio
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.workers.runner import WorkerRunner
+from pytgcalls import PyTgCalls
+from telethon import TelegramClient
+
+from pipecat_telegram import TelegramCallTransport, TelegramLine
+
+
+async def main():
+    api_id, api_hash = int(os.getenv("TELEGRAM_API_ID")), os.getenv("TELEGRAM_API_HASH")
+    async with TelegramClient("bot", api_id, api_hash) as client:
+        calls = PyTgCalls(client)
+        line = TelegramLine(calls, allowed_user_id=int(os.getenv("TELEGRAM_USER_ID")))
+        await calls.start()
+
+        transport = TelegramCallTransport(line, ring=True)
+        # Your STT, LLM, and TTS go between the two.
+        worker = PipelineWorker(Pipeline([transport.input(), transport.output()]))
+
+        @transport.event_handler("on_client_disconnected")
+        @transport.event_handler("on_call_failed")
+        async def on_call_over(transport, user_id_or_reason):
+            await worker.cancel()
+
+        runner = WorkerRunner()
+        await runner.add_workers(worker)
+        await runner.run()
+
+
+asyncio.run(main())
+```
+
+### Answering Calls
+
+Wait for the user to call, then run a pipeline with a transport that does not ring:
+
+```python
+await line.wait_for_call()
+transport = TelegramCallTransport(line, ring=False)
+```
+
+### Hanging Up
+
+Push an `EndWorkerFrame` downstream to hang up once the speech before it has played, for example from a function the LLM calls:
+
+```python
+from pipecat.frames.frames import EndWorkerFrame, TTSSpeakFrame
+
+await params.llm.push_frame(TTSSpeakFrame("Goodbye!"))
+await params.llm.push_frame(EndWorkerFrame())
+```
+
+`await transport.hang_up()` ends the call at once.
+
+## Notes
+
+- **Session file**: It gives full access to the bot's Telegram account. Keep it private, and use it in one process at a time.
+- **User lookup**: Telethon finds a user by id only after the session has seen them, so look the username up once with the same session file.
+- **Echo**: The transport does not cancel echo. If the bot hears itself on a speakerphone, use a headset or the earpiece.
+
+## Event Handlers
+
+| Event                    | Description                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------ |
+| `on_client_connected`    | The call is established. Speech from before this event is dropped, so greet the user here. |
+| `on_client_disconnected` | An established call ended, whoever ended it.                                               |
+| `on_call_failed`         | The call was not established: not answered, declined, busy, or the bot hung up first.      |
+
+The pipeline keeps running after the last two, so cancel its worker there:
+
+```python
+@transport.event_handler("on_client_connected")
+async def on_client_connected(transport, user_id):
+    await worker.queue_frame(TTSSpeakFrame("Hi! How can I help?"))
+
+
+@transport.event_handler("on_call_failed")
+async def on_call_failed(transport, reason):
+    print(f"No call: {reason}")  # No call: not answered
+    await worker.cancel()
+```
+
+## Compatibility
+
+Tested with Pipecat v1.19.0 on Python 3.11 to 3.13. The package is an alpha: short calls were tested on macOS with Apple Silicon, while long calls and calls from Linux are untested. See the [source repository](https://github.com/de-don/pipecat-telegram) for the latest tested version and changelog.
