@@ -4052,6 +4052,15 @@ await worker.queue_frames([
 ```
 
 <Note>
+  An `LLMMessagesUpdateFrame` or `LLMMessagesTransformFrame` that removes the
+  tool message of a function call still in progress cancels that call, whether
+  it is synchronous or async: its handler receives `asyncio.CancelledError`,
+  `on_function_calls_cancelled` fires, and the result never reaches the LLM. To
+  keep a call running through the edit, keep its `tool_calls` message and its
+  tool message in the new messages.
+</Note>
+
+<Note>
   To make the bot **speak** specific text and have it recorded in context (for
   example, a greeting the LLM did not generate), use [`TTSSpeakFrame` with
   `append_to_context=True`](/pipecat/learn/text-to-speech). That path is for
@@ -18461,6 +18470,8 @@ Receive inbound calls from your own carrier, hosted PBX, CPaaS, or CCaaS through
 
 [**SIP Transport Reference →**](/api-reference/server/services/transport/sip)
 
+[**DIDWW SIP Trunk Guide →**](./didww-sip-trunk)
+
 ### WebSocket Providers
 
 Direct integration with telephony providers using WebSocket connections.
@@ -20080,6 +20091,164 @@ For self-hosted production deployment, ensure your servers are:
 - See [Daily SIP](./daily-sip) for the provider-agnostic `provider="daily"` flow that works with any SIP carrier and includes DTMF send/receive
 - Learn about [Daily PSTN integration](./daily-pstn) for direct phone number provisioning
 - Check out [Twilio WebSocket integration](./twilio-websockets) for simpler telephony workflows
+
+# DIDWW SIP Trunk
+Source: https://docs.pipecat.ai/pipecat/telephony/didww-sip-trunk.md
+
+Answer and place phone calls on DIDWW numbers with SIPTransport: inbound and outbound SIP trunks, firewall rules, and concurrent calls.
+
+[DIDWW](https://www.didww.com) is a SIP carrier. It sends calls for your phone numbers to the bot over SIP and takes the bot's outbound calls the same way. The bot is the SIP endpoint, through [`SIPTransport`](/api-reference/server/services/transport/sip), so there is no webhook server and no WebSocket media stream.
+
+<CardGroup cols={2}>
+  <Card
+    title="DIDWW Dial-in Example"
+    icon="phone-arrow-down-left"
+    href="https://github.com/pipecat-ai/pipecat-examples/tree/main/didww-chatbot/inbound"
+  >
+    A bot that answers several calls at once on a DIDWW number
+  </Card>
+  <Card
+    title="DIDWW Dial-out Example"
+    icon="phone-arrow-up-right"
+    href="https://github.com/pipecat-ai/pipecat-examples/tree/main/didww-chatbot/outbound"
+  >
+    A bot that calls a phone number through a DIDWW outbound trunk
+  </Card>
+</CardGroup>
+
+## Prerequisites
+
+- A DIDWW account. Dial-in needs a phone number with [capacity](https://doc.didww.com/phone-numbers/capacity/index.html), since a number without it cannot carry calls. Dial-out needs [outbound trunks](https://doc.didww.com/voice/outbound-trunks/index.html) approved for your account.
+- A host with a public IP address on its own network interface, running the bot as a long-lived process. DIDWW sends SIP and audio straight to that address, so a bot on Pipecat Cloud or behind NAT cannot use this setup.
+- The `sip` extra:
+
+```bash
+uv add "pipecat-ai[sip]"
+```
+
+The samples on this page read the host's address from `PUBLIC_IP`.
+
+## Dial-in
+
+### Create the Inbound Trunk
+
+In the DIDWW User Panel, [create a SIP trunk](https://doc.didww.com/voice/inbound-trunks/sip-trunks/how-to-guides/create-sip-trunk.html) under **Voice > Inbound Trunks** with these settings:
+
+| Setting            | Value                       |
+| ------------------ | --------------------------- |
+| Type               | Static Endpoint             |
+| User Part of R-URI | `{DID}`                     |
+| Host               | The bot's public IP address |
+| Port               | `5060`                      |
+| Transport          | UDP                         |
+| Codecs             | PCMU and PCMA first         |
+| SRTP Mode          | Disabled                    |
+
+Then [assign the trunk](https://doc.didww.com/phone-numbers/my-numbers/how-to-guides/assign-voice-trunk.html) to your number. DIDWW replaces `{DID}` with the number that was called, so a call to +44 20 7946 0123 arrives as `sip:442079460123@<your IP>:5060`.
+
+### Open the Firewall
+
+Allow UDP from DIDWW's [signaling addresses and RTP subnets](https://doc.didww.com/voice/inbound-trunks/sip-trunks/sip-connectivity-reference.html#firewall-and-sbc-allowlist) to port 5060 and to the bot's RTP ports, and block everyone else. The bot answers any call that reaches it, so the firewall decides who can start a conversation.
+
+The bot takes RTP ports from 1024 to 49152. To open a smaller range, pass one to [`SIPConnection`](/api-reference/server/services/transport/sip#sipconnection), with at least two ports for each call: `extra_config=("rtp_ports 10000-10100",)`.
+
+### Listen for Calls
+
+Set `reg_interval=0` and a fixed `sip_port`, so the bot waits for DIDWW's calls instead of registering with a SIP server:
+
+```python
+import os
+
+from pipecat.transports.sip.connection import SIPConnection
+from pipecat.transports.sip.transport import SIPParams, SIPTransport
+
+PUBLIC_IP = os.getenv("PUBLIC_IP")
+
+
+def create_transport():
+    connection = SIPConnection(
+        user="442079460123",  # your DIDWW number, without "+"
+        domain=PUBLIC_IP,
+        reg_interval=0,
+        sip_port=5060,
+        net_interface=PUBLIC_IP,
+        audio_codecs=("PCMU", "PCMA"),
+    )
+    return SIPTransport(
+        connection,
+        SIPParams(audio_in_enabled=True, audio_out_enabled=True),
+    )
+```
+
+`net_interface` keeps a private or container address out of the call's SDP, where DIDWW would send audio to it. `on_connected` fires when the bot is ready for calls, and `on_client_connected` when a caller is on the line.
+
+### Take Several Calls at Once
+
+Each transport holds one call. For more, run one transport and pipeline per call in the same process, with identical connection settings. Above two calls, also set `max_concurrent_calls` to the number of transports on every connection. An incoming call goes to the first idle transport.
+
+When every transport is busy, the bot refuses the call with `486 Busy Here`. To send those calls elsewhere, put the trunk in a DIDWW [trunk group](https://doc.didww.com/voice/inbound-trunks/trunk-groups/index.html) and add 486 to its **Re-routing Disconnect Codes**, which leave it out by default.
+
+The [dial-in example](https://github.com/pipecat-ai/pipecat-examples/tree/main/didww-chatbot/inbound) reuses its pipelines between calls and starts each call with a fresh context.
+
+## Dial-out
+
+### Create the Outbound Trunk
+
+[Create an outbound trunk](https://doc.didww.com/voice/outbound-trunks/how-to-guides/create-outbound-trunk.html) with the **Credentials & IP-Based** method. Add the bot's public IP address to **Allowed SIP IP addresses**, and allow the DIDWW number you want to show as the caller ID. After you create the trunk, its credentials window shows the username, the password, and the hosts to send calls to.
+
+### Place a Call
+
+The connection's `user` is the caller ID, and the trunk's username goes in `auth_user`. `SIPParams.trunk` is one of the trunk's hosts:
+
+```python
+connection = SIPConnection(
+    user="442079460123",  # caller ID: your DIDWW number, without "+"
+    domain=PUBLIC_IP,
+    auth_user=os.getenv("DIDWW_OUT_USER"),
+    password=os.getenv("DIDWW_OUT_PASS"),
+    reg_interval=0,
+    net_interface=PUBLIC_IP,
+    audio_codecs=("PCMU", "PCMA"),
+)
+transport = SIPTransport(
+    connection,
+    SIPParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+        trunk="fra.eu.out.didww.com",
+    ),
+)
+
+
+@transport.event_handler("on_connected")
+async def on_connected(transport, data=None):
+    _, error = await transport.start_dialout({"phoneNumber": "447700900123"})
+    if error:
+        print(f"Call not placed: {error}")
+
+
+@transport.event_handler("on_dialout_error")
+async def on_dialout_error(transport, data):
+    print(f"Call failed: {data['errorMsg']}")
+```
+
+Write `phoneNumber` with the country code and without `+`. `on_client_connected` fires when the callee answers.
+
+## Encrypt Calls
+
+The setup above sends signaling and audio unencrypted. A bot with a fixed `sip_port` takes no inbound calls over TLS, so encrypted dial-in needs a SIP server with a TLS certificate, such as Kamailio, between DIDWW and the bot:
+
+1. Point the DIDWW trunk at the SIP server, with **Transport** set to TLS and **SRTP Mode** to SRTP SDES.
+2. Register the bot with the SIP server, with `reg_interval` left at its default. The bot encrypts audio with SRTP when the call offers it.
+
+## Troubleshooting
+
+| Symptom                                                         | What to check                                                                                                     |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| The caller cannot get through, and the bot logs nothing         | The trunk's host and port, the number's trunk and capacity, and the firewall                                      |
+| The call connects without audio, or ends after about 30 seconds | The firewall's RTP rules and `PUBLIC_IP`. DIDWW and the bot each end a call that receives no media for 30 seconds |
+| Dial-out fails with `401` or `407`                              | The trunk's username and password, and its allowed SIP IP addresses                                               |
+| Dial-out fails with `403`                                       | The trunk's caller ID and destination settings. DIDWW refuses some pairs of caller ID and destination             |
 
 # Twilio WebSocket Integration
 Source: https://docs.pipecat.ai/pipecat/telephony/twilio-websockets.md
@@ -22393,7 +22562,7 @@ This is really helpful for monitoring the status of your spawned machine, and de
   This example is configured to expire after 5 minutes. The bot process is also
   configured to exit after the user leaves the room. This is a good way to
   ensure we don't have any hanging VMs, although you'll likely need to configure
-  this behaviour this to meet your own needs.
+  this behavior to meet your own needs.
 
 You'll also notice that we set `restart policy` to `no`. This prevents the machine attempting to restart after the session has concluded and the process exits.
 
@@ -25410,10 +25579,10 @@ override fun onBotOutput(data: BotOutputData) {
 
 ### Errors
 
-| Event          | Callback         | When it fires                                                                  |
-| -------------- | ---------------- | ------------------------------------------------------------------------------ |
-| `Error`        | `onError`        | Bot signalled an error; `data.fatal` is `true` if the session is unrecoverable |
-| `MessageError` | `onMessageError` | A client message failed or got an error response                               |
+| Event          | Callback         | When it fires                                                                 |
+| -------------- | ---------------- | ----------------------------------------------------------------------------- |
+| `Error`        | `onError`        | Bot signaled an error; `data.fatal` is `true` if the session is unrecoverable |
+| `MessageError` | `onMessageError` | A client message failed or got an error response                              |
 
 Always handle `Error`. If `data.fatal` is `true`, the bot has already disconnected — update your UI accordingly:
 
@@ -29388,7 +29557,7 @@ Starting active sessions can be achieved programmatically via the REST API and P
 
 ## Running an agent
 
-Requests to start an agent requires passing a [public API key](./accounts-and-organizations#api-keys). Keys are used to ensure that only authorized users or apps can start sessions and can be cycled or revoked at any time.
+Requests to the `/start` endpoint require a [public API key](./accounts-and-organizations#api-keys). Keys can be cycled or revoked at any time. A client that connects directly to a WebSocket endpoint needs a token only when the agent is deployed with `websocket_auth = "token"`. See [WebSocket Authentication](/pipecat-cloud/guides/websocket-authentication).
 
 ### Development pattern
 
@@ -34696,6 +34865,22 @@ https://api.pipecat.daily.co/v1/public/webhooks/$ORGANIZATION_ID/$AGENT_NAME/wha
 - Always include the `/whatsapp` path at the end of the webhook URL.
 - Make sure your Pipecat agent is **deployed and running**.
 
+### Require a Key on the Webhook
+
+By default, the webhook starts sessions without a key. To require your public API key, set `whatsapp_auth` in your [deployment config](/api-reference/cli/cloud/deploy) and deploy:
+
+```toml pcc-deploy.toml
+whatsapp_auth = "token"
+```
+
+Then add the key to the end of the webhook URL in the Meta Developer Console:
+
+```
+https://api.pipecat.daily.co/v1/public/webhooks/$ORGANIZATION_ID/$AGENT_NAME/whatsapp/$PUBLIC_API_KEY
+```
+
+Requests without a key get a 404.
+
 ### Pipecat Cloud Secrets
 
 In Pipecat Cloud, configure the following environment variables as **secrets**.
@@ -37379,7 +37564,11 @@ Pipecat Cloud provides several runtime security measures:
 
 ### Who can start sessions with my agents?
 
-Only clients with valid API keys for your organization can start agent sessions. For security best practices:
+Starting a session through the `/start` endpoint requires a valid public API key for your organization. A client that connects directly to a WebSocket endpoint needs a token only when the agent is deployed with `websocket_auth = "token"`. With the default, `"none"`, it can start a session without a key or token. See the [WebSocket Authentication guide](/pipecat-cloud/guides/websocket-authentication).
+
+An agent that takes WhatsApp calls also starts sessions from its WhatsApp webhook, which requires a public API key only when the agent is deployed with `whatsapp_auth = "token"`. See [WhatsApp webhook authentication](/pipecat-cloud/guides/whatsapp#require-a-key-on-the-webhook).
+
+For security best practices:
 
 1. **Use server-side code** to start agent sessions, keeping API keys secure on your server
 2. **Never expose API keys** in client-side code
@@ -37440,7 +37629,7 @@ We maintain comprehensive logging and monitoring:
 
 If you discover a potential security vulnerability:
 
-1. Email us at disclosures@daily.co (we'll acknowledge within one week)
+1. Submit a report through the [form](https://disclosures.daily.co/p/Send-a-report) and see our [policy](https://disclosures.daily.co/p/Policy)
 2. Provide reasonable time for us to resolve the issue before disclosure
 3. Make a good faith effort to avoid violating privacy or degrading service
 
@@ -37483,7 +37672,7 @@ As a customer, you're responsible for:
 
 For security-related questions or to report security issues:
 
-- **Security Issues**: Email disclosures@daily.co to report potential vulnerabilities
+- **Security Issues**: Submit a report through the [form](https://disclosures.daily.co/p/Send-a-report) and see our [policy](https://disclosures.daily.co/p/Policy)
 - **General Support**: Contact help@daily.co for security questions
 
 # Pipecat Cloud HIPAA Compliance
@@ -44014,6 +44203,7 @@ Image generation services receive text inputs and output images.
 | [Azure](/api-reference/server/services/image-generation/azure)         | `uv add "pipecat-ai[azure]"`  | Pipecat    |
 | [fal](/api-reference/server/services/image-generation/fal)             | `uv add "pipecat-ai[fal]"`    | Pipecat    |
 | [Google](/api-reference/server/services/image-generation/google)       | `uv add "pipecat-ai[google]"` | Pipecat    |
+| [GMI Cloud](/api-reference/server/services/image-generation/gmicloud) | `uv add pipecat-gmicloud-image` | Community  |
 | [OpenAI](/api-reference/server/services/image-generation/openai)       | `uv add "pipecat-ai[openai]"` | Pipecat    |
 | [Replicate](/api-reference/server/services/image-generation/replicate) | `uv add pipecat-replicate`    | Community  |
 
@@ -44025,6 +44215,7 @@ Knowledge retrieval services enable context-aware search and retrieval of releva
 | ----------------------------------------------------------------------------- | ------------------------------- | ---------- |
 | [Keenable](/api-reference/server/services/knowledge-retrieval/keenable)       | `uv add "pipecat-ai[keenable]"` | Pipecat    |
 | [Moss](/api-reference/server/services/knowledge-retrieval/moss)               | `uv add pipecat-moss`           | Community  |
+| [Suprsonic](/api-reference/server/services/knowledge-retrieval/suprsonic)     | `uv add pipecat-suprsonic`      | Community  |
 | [WikiVectors](/api-reference/server/services/knowledge-retrieval/wikivectors) | `uv add "wikivectors[pipecat]"` | Community  |
 
 ## Large Language Models
@@ -44116,7 +44307,9 @@ Realtime LLMs (speech-to-speech) are multi-modal models that take in audio, vide
 | [Soniox Omnio](/api-reference/server/services/s2s/soniox-omnio)                | `uv add "pipecat-ai[soniox]"`         | Pipecat    |
 | [Sophon-Realtime](/api-reference/server/services/s2s/sophon-realtime)          | `uv add "pipecat-ai[openai]"`         | Community  |
 | [ThunderPhone](/api-reference/server/services/s2s/thunderphone)                | `uv add pipecat-thunderphone`         | Community  |
+| [Trelis](/api-reference/server/services/s2s/trelis)                            | `uv add pipecat-trelis`               | Community  |
 | [Ultravox](/api-reference/server/services/s2s/ultravox)                        | `uv add "pipecat-ai[ultravox]"`       | Pipecat    |
+| [uRun Voice Agent](/api-reference/server/services/s2s/urun)                    | `uv add urun-pipecat`                 | Community  |
 | [Zoom AI Voice Agent](/api-reference/server/services/s2s/zoom-ai)              | `uv add "pipecat-ai[zoom-ai]"`        | Pipecat    |
 
 ## Serializers
@@ -44147,57 +44340,60 @@ Serializers convert between frames and media streams, enabling real-time communi
 
 Speech-to-Text services receive and audio input and output transcriptions.
 
-| Service                                                         | Setup                                                                         | Maintainer |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------- |
-| [.wave](/api-reference/server/services/stt/dotwave)             | `uv add pipecat-dotwave`                                                      | Community  |
-| [AirCaps AI](/api-reference/server/services/stt/aircaps)        | `uv add pipecat-aircaps`                                                      | Community  |
-| [AssemblyAI](/api-reference/server/services/stt/assemblyai)     | `uv add "pipecat-ai[assemblyai]"`                                             | Pipecat    |
-| [Audrey (p99lab)](/api-reference/server/services/stt/p99lab)    | `uv pip install git+https://github.com/P99Lab/pipecat-p99lab.git`             | Community  |
-| [AWS Transcribe](/api-reference/server/services/stt/aws)        | `uv add "pipecat-ai[aws]"`                                                    | Pipecat    |
-| [Azure](/api-reference/server/services/stt/azure)               | `uv add "pipecat-ai[azure]"`                                                  | Pipecat    |
-| [Bodhan](/api-reference/server/services/stt/bodhan)             | `uv add pipecat-bodhan-stt`                                                   | Community  |
-| [Cartesia](/api-reference/server/services/stt/cartesia)         | `uv add "pipecat-ai[cartesia]"`                                               | Pipecat    |
-| [Chariot](/api-reference/server/services/stt/chariot)           | `uv add pipecat-chariot`                                                      | Community  |
-| [ConvoZen](/api-reference/server/services/stt/convozen)         | `uv add pipecat-convozen`                                                     | Community  |
-| [Deepdub](/api-reference/server/services/stt/deepdub)           | `uv add pipecat-deepdub`                                                      | Community  |
-| [deAPI](/api-reference/server/services/stt/deapi)               | `uv add pipecat-deapi`                                                        | Community  |
-| [Deepgram](/api-reference/server/services/stt/deepgram)         | `uv add "pipecat-ai[deepgram]"`                                               | Pipecat    |
-| [ElevenLabs](/api-reference/server/services/stt/elevenlabs)     | `uv add "pipecat-ai[elevenlabs]"`                                             | Pipecat    |
-| [Fal Wizper](/api-reference/server/services/stt/fal)            | `uv add "pipecat-ai[fal]"`                                                    | Pipecat    |
-| [Floe](/api-reference/server/services/stt/floe)                 | `uv add pipecat-floe`                                                         | Community  |
-| [FunASR](/api-reference/server/services/stt/funasr)             | `uv add "pipecat-ai[funasr]"`                                                 | Pipecat    |
-| [Giggy](/api-reference/server/services/stt/giggy)               | `uv add "pipecat-giggy>=0.2.0"`                                               | Community  |
-| [Gladia](/api-reference/server/services/stt/gladia)             | `uv add "pipecat-ai[gladia]"`                                                 | Pipecat    |
-| [Gnani](/api-reference/server/services/stt/gnani)               | `uv add pipecat-gnani`                                                        | Community  |
-| [Google](/api-reference/server/services/stt/google)             | `uv add "pipecat-ai[google]"`                                                 | Pipecat    |
-| [Gradium](/api-reference/server/services/stt/gradium)           | `uv add "pipecat-ai[gradium]"`                                                | Pipecat    |
-| [Groq (Whisper)](/api-reference/server/services/stt/groq)       | `uv add "pipecat-ai[groq]"`                                                   | Pipecat    |
-| [Hakim](/api-reference/server/services/stt/hakim)               | `uv pip install git+https://github.com/tryHakimAI/hakim-pipecat.git`          | Community  |
-| [Lokutor](/api-reference/server/services/stt/lokutor)           | `uv add pipecat-lokutor`                                                      | Community  |
-| [Meta](/api-reference/server/services/stt/meta)                 | `uv add "pipecat-ai[meta]"`                                                   | Pipecat    |
-| [Mistral](/api-reference/server/services/stt/mistral)           | `uv add "pipecat-ai[mistral]"`                                                | Pipecat    |
-| [Moonshine](/api-reference/server/services/stt/moonshine)       | `uv add "pipecat-ai[moonshine]"`                                              | Pipecat    |
-| [NVIDIA](/api-reference/server/services/stt/nvidia)             | `uv add "pipecat-ai[nvidia]"`                                                 | Pipecat    |
-| [OpenAI](/api-reference/server/services/stt/openai)             | `uv add "pipecat-ai[openai]"`                                                 | Pipecat    |
-| [Oruk](/api-reference/server/services/stt/oruk)                 | `uv add "pipecat-oruk==0.1.0rc1"`                                             | Community  |
-| [PyAI Hear](/api-reference/server/services/stt/pyai)            | `uv add pipecat-pyai==0.1.5`                                                  | Community  |
-| [Quickdial](/api-reference/server/services/stt/quickdial)       | `uv add pipecat-quickdial`                                                    | Community  |
-| [Rime](/api-reference/server/services/stt/rime)                 | `uv add "pipecat-ai[rime]"`                                                   | Pipecat    |
-| [Ringg AI](/api-reference/server/services/stt/ringg)            | `uv pip install git+https://github.com/Stonkr/pipecat-ringg.git`              | Community  |
-| [RTZR](/api-reference/server/services/stt/rtzr)                 | `uv add pipecat-rtzr`                                                         | Community  |
-| [Saidwire](/api-reference/server/services/stt/saidwire)         | `uv add pipecat-saidwire`                                                     | Community  |
-| [Sarvam](/api-reference/server/services/stt/sarvam)             | `uv add "pipecat-ai[sarvam]"`                                                 | Pipecat    |
-| [Simplismart](/api-reference/server/services/stt/simplismart)   | `uv add pipecat-simplismart`                                                  | Community  |
-| [SLNG](/api-reference/server/services/stt/slng)                 | `uv add pipecat-slng`                                                         | Community  |
-| [Smallest](/api-reference/server/services/stt/smallest)         | `uv add "pipecat-ai[smallest]"`                                               | Pipecat    |
-| [Soniox](/api-reference/server/services/stt/soniox)             | `uv add "pipecat-ai[soniox]"`                                                 | Pipecat    |
-| [Speechmatics](/api-reference/server/services/stt/speechmatics) | `uv add "pipecat-ai[speechmatics]"`                                           | Pipecat    |
-| [Sprag](/api-reference/server/services/stt/sprag)               | `uv add pipecat-sprag`                                                        | Community  |
-| [Together AI](/api-reference/server/services/stt/together)      | `uv add "pipecat-ai[together]"`                                               | Pipecat    |
-| [Uplift AI](/api-reference/server/services/stt/upliftai)        | `uv pip install git+https://github.com/havkerboi123/pipecat-upliftai-stt.git` | Community  |
-| [Whisper](/api-reference/server/services/stt/whisper)           | `uv add "pipecat-ai[whisper]"`                                                | Pipecat    |
-| [xAI](/api-reference/server/services/stt/xai)                   | `uv add "pipecat-ai[xai]"`                                                    | Pipecat    |
-| [Zoom AI](/api-reference/server/services/stt/zoom-ai)           | `uv add "pipecat-ai[zoom-ai]"`                                                | Pipecat    |
+| Service                                                         | Setup                                                                                        | Maintainer |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ---------- |
+| [.wave](/api-reference/server/services/stt/dotwave)             | `uv add pipecat-dotwave`                                                                     | Community  |
+| [AirCaps AI](/api-reference/server/services/stt/aircaps)        | `uv add pipecat-aircaps`                                                                     | Community  |
+| [AssemblyAI](/api-reference/server/services/stt/assemblyai)     | `uv add "pipecat-ai[assemblyai]"`                                                            | Pipecat    |
+| [Audrey (p99lab)](/api-reference/server/services/stt/p99lab)    | `uv pip install git+https://github.com/P99Lab/pipecat-p99lab.git`                            | Community  |
+| [AWS Transcribe](/api-reference/server/services/stt/aws)        | `uv add "pipecat-ai[aws]"`                                                                   | Pipecat    |
+| [Azure](/api-reference/server/services/stt/azure)               | `uv add "pipecat-ai[azure]"`                                                                 | Pipecat    |
+| [Bodhan](/api-reference/server/services/stt/bodhan)             | `uv add pipecat-bodhan-stt`                                                                  | Community  |
+| [Cartesia](/api-reference/server/services/stt/cartesia)         | `uv add "pipecat-ai[cartesia]"`                                                              | Pipecat    |
+| [Chariot](/api-reference/server/services/stt/chariot)           | `uv add pipecat-chariot`                                                                     | Community  |
+| [ConvoZen](/api-reference/server/services/stt/convozen)         | `uv add pipecat-convozen`                                                                    | Community  |
+| [Deepdub](/api-reference/server/services/stt/deepdub)           | `uv add pipecat-deepdub`                                                                     | Community  |
+| [deAPI](/api-reference/server/services/stt/deapi)               | `uv add pipecat-deapi`                                                                       | Community  |
+| [Deepgram](/api-reference/server/services/stt/deepgram)         | `uv add "pipecat-ai[deepgram]"`                                                              | Pipecat    |
+| [ElevenLabs](/api-reference/server/services/stt/elevenlabs)     | `uv add "pipecat-ai[elevenlabs]"`                                                            | Pipecat    |
+| [Fal Wizper](/api-reference/server/services/stt/fal)            | `uv add "pipecat-ai[fal]"`                                                                   | Pipecat    |
+| [Floe](/api-reference/server/services/stt/floe)                 | `uv add pipecat-floe`                                                                        | Community  |
+| [Fonada](/api-reference/server/services/stt/fonada)             | `uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"` | Community  |
+| [FunASR](/api-reference/server/services/stt/funasr)             | `uv add "pipecat-ai[funasr]"`                                                                | Pipecat    |
+| [Giggy](/api-reference/server/services/stt/giggy)               | `uv add "pipecat-giggy>=0.2.0"`                                                              | Community  |
+| [Gladia](/api-reference/server/services/stt/gladia)             | `uv add "pipecat-ai[gladia]"`                                                                | Pipecat    |
+| [Gnani](/api-reference/server/services/stt/gnani)               | `uv add pipecat-gnani`                                                                       | Community  |
+| [Google](/api-reference/server/services/stt/google)             | `uv add "pipecat-ai[google]"`                                                                | Pipecat    |
+| [Gradium](/api-reference/server/services/stt/gradium)           | `uv add "pipecat-ai[gradium]"`                                                               | Pipecat    |
+| [Groq (Whisper)](/api-reference/server/services/stt/groq)       | `uv add "pipecat-ai[groq]"`                                                                  | Pipecat    |
+| [Hakim](/api-reference/server/services/stt/hakim)               | `uv pip install git+https://github.com/tryHakimAI/hakim-pipecat.git`                         | Community  |
+| [Lokutor](/api-reference/server/services/stt/lokutor)           | `uv add pipecat-lokutor`                                                                     | Community  |
+| [Meta](/api-reference/server/services/stt/meta)                 | `uv add "pipecat-ai[meta]"`                                                                  | Pipecat    |
+| [Mistral](/api-reference/server/services/stt/mistral)           | `uv add "pipecat-ai[mistral]"`                                                               | Pipecat    |
+| [Moonshine](/api-reference/server/services/stt/moonshine)       | `uv add "pipecat-ai[moonshine]"`                                                             | Pipecat    |
+| [NVIDIA](/api-reference/server/services/stt/nvidia)             | `uv add "pipecat-ai[nvidia]"`                                                                | Pipecat    |
+| [OpenAI](/api-reference/server/services/stt/openai)             | `uv add "pipecat-ai[openai]"`                                                                | Pipecat    |
+| [Oruk](/api-reference/server/services/stt/oruk)                 | `uv add "pipecat-oruk==0.1.0rc1"`                                                            | Community  |
+| [PyAI Hear](/api-reference/server/services/stt/pyai)            | `uv add pipecat-pyai==0.1.6`                                                                 | Community  |
+| [Quickdial](/api-reference/server/services/stt/quickdial)       | `uv add pipecat-quickdial`                                                                   | Community  |
+| [Rime](/api-reference/server/services/stt/rime)                 | `uv add "pipecat-ai[rime]"`                                                                  | Pipecat    |
+| [Ringg AI](/api-reference/server/services/stt/ringg)            | `uv pip install git+https://github.com/Stonkr/pipecat-ringg.git`                             | Community  |
+| [RTZR](/api-reference/server/services/stt/rtzr)                 | `uv add pipecat-rtzr`                                                                        | Community  |
+| [Saidwire](/api-reference/server/services/stt/saidwire)         | `uv add pipecat-saidwire`                                                                    | Community  |
+| [Sarvam](/api-reference/server/services/stt/sarvam)             | `uv add "pipecat-ai[sarvam]"`                                                                | Pipecat    |
+| [Simplismart](/api-reference/server/services/stt/simplismart)   | `uv add pipecat-simplismart`                                                                 | Community  |
+| [SLNG](/api-reference/server/services/stt/slng)                 | `uv add pipecat-slng`                                                                        | Community  |
+| [Smallest](/api-reference/server/services/stt/smallest)         | `uv add "pipecat-ai[smallest]"`                                                              | Pipecat    |
+| [Soniox](/api-reference/server/services/stt/soniox)             | `uv add "pipecat-ai[soniox]"`                                                                | Pipecat    |
+| [Speechmatics](/api-reference/server/services/stt/speechmatics) | `uv add "pipecat-ai[speechmatics]"`                                                          | Pipecat    |
+| [Sprag](/api-reference/server/services/stt/sprag)               | `uv add pipecat-sprag`                                                                       | Community  |
+| [Suprsonic](/api-reference/server/services/stt/suprsonic)       | `uv add pipecat-suprsonic`                                                                   | Community  |
+| [Together AI](/api-reference/server/services/stt/together)      | `uv add "pipecat-ai[together]"`                                                              | Pipecat    |
+| [Trelis](/api-reference/server/services/stt/trelis)             | `uv add pipecat-trelis`                                                                      | Community  |
+| [Uplift AI](/api-reference/server/services/stt/upliftai)        | `uv pip install git+https://github.com/havkerboi123/pipecat-upliftai-stt.git`                | Community  |
+| [Whisper](/api-reference/server/services/stt/whisper)           | `uv add "pipecat-ai[whisper]"`                                                               | Pipecat    |
+| [xAI](/api-reference/server/services/stt/xai)                   | `uv add "pipecat-ai[xai]"`                                                                   | Pipecat    |
+| [Zoom AI](/api-reference/server/services/stt/zoom-ai)           | `uv add "pipecat-ai[zoom-ai]"`                                                               | Pipecat    |
 
 ## Text-to-Speech
 
@@ -44205,81 +44401,85 @@ Text-to-Speech services receive text input and output audio streams or chunks.
 
 For the services and models that perform expression tags, such as laughter or a warm delivery, see [Expressive TTS Services](/api-reference/server/expressive/tts-services).
 
-| Service                                                           | Setup                                                                                           | Maintainer |
-| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------- |
-| [AssemblyAI](/api-reference/server/services/tts/assemblyai)       | `uv add "pipecat-ai[assemblyai]"`                                                               | Pipecat    |
-| [Async](/api-reference/server/services/tts/asyncai)               | `uv add "pipecat-ai[asyncai]"`                                                                  | Pipecat    |
-| [AWS Polly](/api-reference/server/services/tts/aws)               | `uv add "pipecat-ai[aws]"`                                                                      | Pipecat    |
-| [Azure](/api-reference/server/services/tts/azure)                 | `uv add "pipecat-ai[azure]"`                                                                    | Pipecat    |
-| [Bland](/api-reference/server/services/tts/bland)                 | `uv add "pipecat-ai[bland]"`                                                                    | Pipecat    |
-| [Bodhan](/api-reference/server/services/tts/bodhan)               | `uv add pipecat-bodhan-tts`                                                                     | Community  |
-| [Boson Higgs](/api-reference/server/services/tts/boson)           | `uv add pipecat-boson`                                                                          | Community  |
-| [Camb AI](/api-reference/server/services/tts/camb)                | `uv add "pipecat-ai[camb]"`                                                                     | Pipecat    |
-| [Cartesia](/api-reference/server/services/tts/cartesia)           | `uv add "pipecat-ai[cartesia]"`                                                                 | Pipecat    |
-| [Chariot](/api-reference/server/services/tts/chariot)             | `uv add pipecat-chariot`                                                                        | Community  |
-| [ConvoZen](/api-reference/server/services/tts/convozen)           | `uv add pipecat-convozen`                                                                       | Community  |
-| [Deepdub](/api-reference/server/services/tts/deepdub)             | `uv add pipecat-deepdub`                                                                        | Community  |
-| [deAPI](/api-reference/server/services/tts/deapi)                 | `uv add pipecat-deapi`                                                                          | Community  |
-| [Deepgram](/api-reference/server/services/tts/deepgram)           | `uv add "pipecat-ai[deepgram]"`                                                                 | Pipecat    |
-| [ElevenLabs](/api-reference/server/services/tts/elevenlabs)       | `uv add "pipecat-ai[elevenlabs]"`                                                               | Pipecat    |
-| [Fish](/api-reference/server/services/tts/fish)                   | `uv add "pipecat-ai[fish]"`                                                                     | Pipecat    |
-| [Floe](/api-reference/server/services/tts/floe)                   | `uv add pipecat-floe`                                                                           | Community  |
-| [Gandr](/api-reference/server/services/tts/gandr)                 | `uv add pipecat-gandr`                                                                          | Community  |
-| [Gnani](/api-reference/server/services/tts/gnani)                 | `uv add pipecat-gnani`                                                                          | Community  |
-| [Giggy](/api-reference/server/services/tts/giggy)                 | `uv add pipecat-giggy`                                                                          | Community  |
-| [GMI Cloud](/api-reference/server/services/tts/gmicloud)          | `uv add pipecat-gmicloud`                                                                       | Community  |
-| [Google](/api-reference/server/services/tts/google)               | `uv add "pipecat-ai[google]"`                                                                   | Pipecat    |
-| [Gradium](/api-reference/server/services/tts/gradium)             | `uv add "pipecat-ai[gradium]"`                                                                  | Pipecat    |
-| [Groq](/api-reference/server/services/tts/groq)                   | `uv add "pipecat-ai[groq]"`                                                                     | Pipecat    |
-| [Hakim](/api-reference/server/services/tts/hakim)                 | `uv pip install git+https://github.com/tryHakimAI/hakim-pipecat.git`                            | Community  |
-| [HeyGen](/api-reference/server/services/tts/heygen)               | No dependencies required                                                                        | Pipecat    |
-| [Inworld](/api-reference/server/services/tts/inworld)             | `uv add "pipecat-ai[inworld]"`                                                                  | Pipecat    |
-| [Kalpa](/api-reference/server/services/tts/kalpa)                 | `uv add pipecat-kalpa`                                                                          | Community  |
-| [Kokoro](/api-reference/server/services/tts/kokoro)               | `uv add "pipecat-ai[kokoro]"`                                                                   | Pipecat    |
-| [Lokutor](/api-reference/server/services/tts/lokutor)             | `uv add pipecat-lokutor`                                                                        | Community  |
-| [Maya](/api-reference/server/services/tts/maya)                   | `uv add "pipecat-maya @ git+https://github.com/MayaResearch/pipecat-maya.git@v0.1.0"`           | Community  |
-| [MiniMax](/api-reference/server/services/tts/minimax)             | No dependencies required                                                                        | Pipecat    |
-| [Mirai](/api-reference/server/services/tts/mirai)                 | `uv add pipecat-mirai`                                                                          | Community  |
-| [Mistral](/api-reference/server/services/tts/mistral)             | `uv add "pipecat-ai[mistral]"`                                                                  | Pipecat    |
-| [Murf AI](/api-reference/server/services/tts/murf)                | `uv add pipecat-murf-tts`                                                                       | Community  |
-| [Neuphonic](/api-reference/server/services/tts/neuphonic)         | `uv add "pipecat-ai[neuphonic]"`                                                                | Pipecat    |
-| [NVIDIA](/api-reference/server/services/tts/nvidia)               | `uv add "pipecat-ai[nvidia]"`                                                                   | Pipecat    |
-| [OpenAI](/api-reference/server/services/tts/openai)               | `uv add "pipecat-ai[openai]"`                                                                   | Pipecat    |
-| [Pipecat TTS Cache](/api-reference/server/services/tts/tts-cache) | `uv add pipecat-tts-cache`                                                                      | Community  |
-| [Piper](/api-reference/server/services/tts/piper)                 | `uv add "pipecat-ai[piper]"`                                                                    | Pipecat    |
-| [Plivo](/api-reference/server/services/tts/plivo)                 | `uv add "pipecat-ai[plivo]"`                                                                    | Pipecat    |
-| [Pocket TTS](/api-reference/server/services/tts/pocket-tts)       | `uv add "pipecat-ai[pocket-tts]"`                                                               | Pipecat    |
-| [ReadAloud](/api-reference/server/services/tts/readaloud)         | `uv add pipecat-readaloud`                                                                      | Community  |
-| [ResembleAI](/api-reference/server/services/tts/resembleai)       | `uv add "pipecat-ai[resembleai]"`                                                               | Pipecat    |
-| [Respeecher](/api-reference/server/services/tts/respeecher)       | `uv add pipecat-respeecher`                                                                     | Community  |
-| [PyAI Speak](/api-reference/server/services/tts/pyai)             | `uv add pipecat-pyai==0.1.5`                                                                    | Community  |
-| [Quickdial](/api-reference/server/services/tts/quickdial)         | `uv add pipecat-quickdial`                                                                      | Community  |
-| [Rime](/api-reference/server/services/tts/rime)                   | `uv add "pipecat-ai[rime]"`                                                                     | Pipecat    |
-| [Rumik AI](/api-reference/server/services/tts/rumik)              | `uv add pipecat-rumik`                                                                          | Community  |
-| [Sarvam](/api-reference/server/services/tts/sarvam)               | `uv add "pipecat-ai[sarvam]"`                                                                   | Pipecat    |
-| [SILMA AI](/api-reference/server/services/tts/silma)              | `uv add pipecat-silma`                                                                          | Community  |
-| [Simplismart](/api-reference/server/services/tts/simplismart)     | `uv add pipecat-simplismart`                                                                    | Community  |
-| [SLNG](/api-reference/server/services/tts/slng)                   | `uv add pipecat-slng`                                                                           | Community  |
-| [Smallest AI](/api-reference/server/services/tts/smallest)        | `uv add "pipecat-ai[smallest]"`                                                                 | Pipecat    |
-| [SonexLabs](/api-reference/server/services/tts/sonex)             | `uv add pipecat-sonex`                                                                          | Community  |
-| [Soniox](/api-reference/server/services/tts/soniox)               | `uv add "pipecat-ai[soniox]"`                                                                   | Pipecat    |
-| [Speechify](/api-reference/server/services/tts/speechify)         | `uv add "pipecat-ai[speechify]"`                                                                | Pipecat    |
-| [Speechmatics](/api-reference/server/services/tts/speechmatics)   | `uv add "pipecat-ai[speechmatics]"`                                                             | Pipecat    |
-| [Sprag](/api-reference/server/services/tts/sprag)                 | `uv add pipecat-sprag`                                                                          | Community  |
-| [Supertonic](/api-reference/server/services/tts/supertonic)       | `uv add pipecat-supertonic`                                                                     | Community  |
-| [Together AI](/api-reference/server/services/tts/together)        | `uv add "pipecat-ai[together]"`                                                                 | Pipecat    |
-| [Typecast](/api-reference/server/services/tts/typecast)           | `uv add pipecat-ai-typecast`                                                                    | Community  |
-| [Uplift AI](/api-reference/server/services/tts/upliftai)          | `uv pip install git+https://github.com/havkerboi123/pipecat-upliftai-tts.git`                   | Community  |
-| [Vakyam AI](/api-reference/server/services/tts/vakyam)            | `uv add pipecat-vakyam`                                                                         | Community  |
-| [Vartaloop](/api-reference/server/services/tts/vartaloop)         | `uv add "pipecat-vartaloop @ git+https://github.com/vartalaap-si/pipecat-vartaloop.git@v0.1.0"` | Community  |
-| [Voice.ai](/api-reference/server/services/tts/voiceai)            | `uv pip install git+https://github.com/voice-ai/voice-ai-pipecat-tts.git`                       | Community  |
+| Service                                                           | Setup                                                                                                 | Maintainer |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------- |
+| [Aniwaffle](/api-reference/server/services/tts/aniwaffle)         | `uv add "pipecat-aniwaffle @ git+https://github.com/NaryaAI/pipecat-aniwaffle"`                       | Community  |
+| [AssemblyAI](/api-reference/server/services/tts/assemblyai)       | `uv add "pipecat-ai[assemblyai]"`                                                                     | Pipecat    |
+| [Async](/api-reference/server/services/tts/asyncai)               | `uv add "pipecat-ai[asyncai]"`                                                                        | Pipecat    |
+| [AWS Polly](/api-reference/server/services/tts/aws)               | `uv add "pipecat-ai[aws]"`                                                                            | Pipecat    |
+| [Azure](/api-reference/server/services/tts/azure)                 | `uv add "pipecat-ai[azure]"`                                                                          | Pipecat    |
+| [Bland](/api-reference/server/services/tts/bland)                 | `uv add "pipecat-ai[bland]"`                                                                          | Pipecat    |
+| [Bodhan](/api-reference/server/services/tts/bodhan)               | `uv add pipecat-bodhan-tts`                                                                           | Community  |
+| [Boson Higgs](/api-reference/server/services/tts/boson)           | `uv add pipecat-boson`                                                                                | Community  |
+| [Camb AI](/api-reference/server/services/tts/camb)                | `uv add "pipecat-ai[camb]"`                                                                           | Pipecat    |
+| [Cartesia](/api-reference/server/services/tts/cartesia)           | `uv add "pipecat-ai[cartesia]"`                                                                       | Pipecat    |
+| [Chariot](/api-reference/server/services/tts/chariot)             | `uv add pipecat-chariot`                                                                              | Community  |
+| [ConvoZen](/api-reference/server/services/tts/convozen)           | `uv add pipecat-convozen`                                                                             | Community  |
+| [Deepdub](/api-reference/server/services/tts/deepdub)             | `uv add pipecat-deepdub`                                                                              | Community  |
+| [deAPI](/api-reference/server/services/tts/deapi)                 | `uv add pipecat-deapi`                                                                                | Community  |
+| [Deepgram](/api-reference/server/services/tts/deepgram)           | `uv add "pipecat-ai[deepgram]"`                                                                       | Pipecat    |
+| [ElevenLabs](/api-reference/server/services/tts/elevenlabs)       | `uv add "pipecat-ai[elevenlabs]"`                                                                     | Pipecat    |
+| [Fish](/api-reference/server/services/tts/fish)                   | `uv add "pipecat-ai[fish]"`                                                                           | Pipecat    |
+| [Floe](/api-reference/server/services/tts/floe)                   | `uv add pipecat-floe`                                                                                 | Community  |
+| [Fonada](/api-reference/server/services/tts/fonada)               | `uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"`          | Community  |
+| [Gandr](/api-reference/server/services/tts/gandr)                 | `uv add pipecat-gandr`                                                                                | Community  |
+| [Gnani](/api-reference/server/services/tts/gnani)                 | `uv add pipecat-gnani`                                                                                | Community  |
+| [Giggy](/api-reference/server/services/tts/giggy)                 | `uv add pipecat-giggy`                                                                                | Community  |
+| [GMI Cloud](/api-reference/server/services/tts/gmicloud)          | `uv add pipecat-gmicloud`                                                                             | Community  |
+| [Google](/api-reference/server/services/tts/google)               | `uv add "pipecat-ai[google]"`                                                                         | Pipecat    |
+| [Gradium](/api-reference/server/services/tts/gradium)             | `uv add "pipecat-ai[gradium]"`                                                                        | Pipecat    |
+| [Groq](/api-reference/server/services/tts/groq)                   | `uv add "pipecat-ai[groq]"`                                                                           | Pipecat    |
+| [Hakim](/api-reference/server/services/tts/hakim)                 | `uv pip install git+https://github.com/tryHakimAI/hakim-pipecat.git`                                  | Community  |
+| [HeyGen](/api-reference/server/services/tts/heygen)               | No dependencies required                                                                              | Pipecat    |
+| [Inworld](/api-reference/server/services/tts/inworld)             | `uv add "pipecat-ai[inworld]"`                                                                        | Pipecat    |
+| [Kalpa](/api-reference/server/services/tts/kalpa)                 | `uv add pipecat-kalpa`                                                                                | Community  |
+| [Kokoro](/api-reference/server/services/tts/kokoro)               | `uv add "pipecat-ai[kokoro]"`                                                                         | Pipecat    |
+| [Lokutor](/api-reference/server/services/tts/lokutor)             | `uv add pipecat-lokutor`                                                                              | Community  |
+| [Maya](/api-reference/server/services/tts/maya)                   | `uv add "pipecat-maya @ git+https://github.com/MayaResearch/pipecat-maya.git@v0.1.0"`                 | Community  |
+| [MiniMax](/api-reference/server/services/tts/minimax)             | No dependencies required                                                                              | Pipecat    |
+| [Mirai](/api-reference/server/services/tts/mirai)                 | `uv add pipecat-mirai`                                                                                | Community  |
+| [Mistral](/api-reference/server/services/tts/mistral)             | `uv add "pipecat-ai[mistral]"`                                                                        | Pipecat    |
+| [Murf AI](/api-reference/server/services/tts/murf)                | `uv add pipecat-murf-tts`                                                                             | Community  |
+| [Neuphonic](/api-reference/server/services/tts/neuphonic)         | `uv add "pipecat-ai[neuphonic]"`                                                                      | Pipecat    |
+| [NVIDIA](/api-reference/server/services/tts/nvidia)               | `uv add "pipecat-ai[nvidia]"`                                                                         | Pipecat    |
+| [OpenAI](/api-reference/server/services/tts/openai)               | `uv add "pipecat-ai[openai]"`                                                                         | Pipecat    |
+| [Pipecat TTS Cache](/api-reference/server/services/tts/tts-cache) | `uv add pipecat-tts-cache`                                                                            | Community  |
+| [Piper](/api-reference/server/services/tts/piper)                 | `uv add "pipecat-ai[piper]"`                                                                          | Pipecat    |
+| [Plivo](/api-reference/server/services/tts/plivo)                 | `uv add "pipecat-ai[plivo]"`                                                                          | Pipecat    |
+| [Pocket TTS](/api-reference/server/services/tts/pocket-tts)       | `uv add "pipecat-ai[pocket-tts]"`                                                                     | Pipecat    |
+| [ReadAloud](/api-reference/server/services/tts/readaloud)         | `uv add pipecat-readaloud`                                                                            | Community  |
+| [ResembleAI](/api-reference/server/services/tts/resembleai)       | `uv add "pipecat-ai[resembleai]"`                                                                     | Pipecat    |
+| [Respeecher](/api-reference/server/services/tts/respeecher)       | `uv add pipecat-respeecher`                                                                           | Community  |
+| [PyAI Speak](/api-reference/server/services/tts/pyai)             | `uv add pipecat-pyai==0.1.6`                                                                          | Community  |
+| [Quickdial](/api-reference/server/services/tts/quickdial)         | `uv add pipecat-quickdial`                                                                            | Community  |
+| [Rime](/api-reference/server/services/tts/rime)                   | `uv add "pipecat-ai[rime]"`                                                                           | Pipecat    |
+| [Rumik AI](/api-reference/server/services/tts/rumik)              | `uv add pipecat-rumik`                                                                                | Community  |
+| [Sarvam](/api-reference/server/services/tts/sarvam)               | `uv add "pipecat-ai[sarvam]"`                                                                         | Pipecat    |
+| [SILMA AI](/api-reference/server/services/tts/silma)              | `uv add pipecat-silma`                                                                                | Community  |
+| [Simplismart](/api-reference/server/services/tts/simplismart)     | `uv add pipecat-simplismart`                                                                          | Community  |
+| [SLNG](/api-reference/server/services/tts/slng)                   | `uv add pipecat-slng`                                                                                 | Community  |
+| [Smallest AI](/api-reference/server/services/tts/smallest)        | `uv add "pipecat-ai[smallest]"`                                                                       | Pipecat    |
+| [SonexLabs](/api-reference/server/services/tts/sonex)             | `uv add pipecat-sonex`                                                                                | Community  |
+| [Soniox](/api-reference/server/services/tts/soniox)               | `uv add "pipecat-ai[soniox]"`                                                                         | Pipecat    |
+| [Speechify](/api-reference/server/services/tts/speechify)         | `uv add "pipecat-ai[speechify]"`                                                                      | Pipecat    |
+| [Speechmatics](/api-reference/server/services/tts/speechmatics)   | `uv add "pipecat-ai[speechmatics]"`                                                                   | Pipecat    |
+| [Sprag](/api-reference/server/services/tts/sprag)                 | `uv add pipecat-sprag`                                                                                | Community  |
+| [Supertonic](/api-reference/server/services/tts/supertonic)       | `uv add pipecat-supertonic`                                                                           | Community  |
+| [Suprsonic](/api-reference/server/services/tts/suprsonic)         | `uv add pipecat-suprsonic`                                                                            | Community  |
+| [Together AI](/api-reference/server/services/tts/together)        | `uv add "pipecat-ai[together]"`                                                                       | Pipecat    |
+| [Trelis](/api-reference/server/services/tts/trelis)               | `uv add pipecat-trelis`                                                                               | Community  |
+| [Typecast](/api-reference/server/services/tts/typecast)           | `uv add pipecat-ai-typecast`                                                                          | Community  |
+| [Uplift AI](/api-reference/server/services/tts/upliftai)          | `uv pip install git+https://github.com/havkerboi123/pipecat-upliftai-tts.git`                         | Community  |
+| [Vakyam AI](/api-reference/server/services/tts/vakyam)            | `uv add pipecat-vakyam`                                                                               | Community  |
+| [Vartaloop](/api-reference/server/services/tts/vartaloop)         | `uv add "pipecat-vartaloop @ git+https://github.com/vartalaap-si/pipecat-vartaloop.git@v0.1.0"`       | Community  |
+| [Voice.ai](/api-reference/server/services/tts/voiceai)            | `uv pip install git+https://github.com/voice-ai/voice-ai-pipecat-tts.git`                             | Community  |
 | [Voicefinder](/api-reference/server/services/tts/voicefinder)     | `uv add "pipecat-voicefinder @ git+https://github.com/voicefinder-io/pipecat-voicefinder.git@v0.1.0"` | Community  |
-| [Voicemaker](/api-reference/server/services/tts/voicemaker)       | `uv add pipecat-voicemaker`                                                                     | Community  |
-| [xAI](/api-reference/server/services/tts/xai)                     | `uv add "pipecat-ai[xai]"`                                                                      | Pipecat    |
-| [XTTS](/api-reference/server/services/tts/xtts) (deprecated)      | No dependencies required                                                                        | Pipecat    |
-| [XTTS-vLLM](/api-reference/server/services/tts/xtts-vllm)         | `uv add pipecat-xtts-vllm`                                                                      | Community  |
-| [ZONOS3](/api-reference/server/services/tts/zonos3)               | `uv add pipecat-zonos3`                                                                         | Community  |
-| [Zoom AI](/api-reference/server/services/tts/zoom-ai)             | `uv add "pipecat-ai[zoom-ai]"`                                                                  | Pipecat    |
+| [Voicemaker](/api-reference/server/services/tts/voicemaker)       | `uv add pipecat-voicemaker`                                                                           | Community  |
+| [xAI](/api-reference/server/services/tts/xai)                     | `uv add "pipecat-ai[xai]"`                                                                            | Pipecat    |
+| [XTTS](/api-reference/server/services/tts/xtts) (deprecated)      | No dependencies required                                                                              | Pipecat    |
+| [XTTS-vLLM](/api-reference/server/services/tts/xtts-vllm)         | `uv add pipecat-xtts-vllm`                                                                            | Community  |
+| [ZONOS3](/api-reference/server/services/tts/zonos3)               | `uv add pipecat-zonos3`                                                                               | Community  |
+| [Zoom AI](/api-reference/server/services/tts/zoom-ai)             | `uv add "pipecat-ai[zoom-ai]"`                                                                        | Pipecat    |
 
 ## Translation
 
@@ -44316,6 +44516,7 @@ Turn detection models decide when the user has finished speaking.
 | Service                                                                           | Setup                                                         | Maintainer |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------- | ---------- |
 | [Alkove](/api-reference/server/utilities/turn-detection/alkove-turn)              | `uv add pipecat-alkove`                                       | Community  |
+| [Euphon VAD-R](/api-reference/server/utilities/turn-detection/euphon-vad-r)       | `uv add pipecat-euphon-vad-r`                                 | Community  |
 | [Krisp VIVA Turn](/api-reference/server/utilities/turn-detection/krisp-viva-turn) | [Install the Krisp SDK](/pipecat/features/krisp-viva)         | Pipecat    |
 | [Marimba](/api-reference/server/utilities/turn-detection/marimba-turn)            | `uv add "marimba-audio[pipecat]"`                             | Community  |
 | [Smart Turn](/api-reference/server/utilities/turn-detection/smart-turn-overview)  | Built in                                                      | Pipecat    |
@@ -44329,6 +44530,7 @@ VAD services analyze audio input to detect when a user starts and stops speaking
 | ------------------------------------------------------------------------------ | ----------------------------------------------------- | ---------- |
 | [ai-coustics Quail](/api-reference/server/services/vad/aic-quail-vad-analyzer) | `uv add "pipecat-ai[aic]"`                            | Pipecat    |
 | [Alkove](/api-reference/server/services/vad/alkove-vad)                        | `uv add pipecat-alkove`                               | Community  |
+| [Euphon VAD-R](/api-reference/server/utilities/turn-detection/euphon-vad-r)    | `uv add pipecat-euphon-vad-r`                         | Community  |
 | [FIRE RED VAD](/api-reference/server/services/vad/fire-vad)                    | `uv add pipecat-firered-vad`                          | Community  |
 | [Krisp VIVA](/api-reference/server/services/vad/krisp-viva-vad-analyzer)       | [Install the Krisp SDK](/pipecat/features/krisp-viva) | Pipecat    |
 | [Silero](/api-reference/server/services/vad/silero-vad-analyzer)               | Built in                                              | Pipecat    |
@@ -44345,6 +44547,7 @@ Video services enable you to build an avatar where audio and video are synchroni
 | [bitHuman](/api-reference/server/services/video/bithuman)       | `uv add pipecat-bithuman`     | Community  |
 | [ChatFX Avatar](/api-reference/server/services/video/chatfx)    | `uv add pipecat-chatfx`       | Community  |
 | [HeyGen](/api-reference/server/services/video/heygen)           | `uv add "pipecat-ai[heygen]"` | Pipecat    |
+| [Klyvo](/api-reference/server/services/video/klyvo)             | `uv add pipecat-klyvo`        | Community  |
 | [MeshLite](/api-reference/server/services/video/meshlite)       | `uv add pipecat-meshlite`     | Community  |
 | [Ojin](/api-reference/server/services/video/ojin)               | `uv add pipecat-ojin`         | Community  |
 | [Protoface](/api-reference/server/services/video/protoface)     | `uv add pipecat-protoface`    | Community  |
@@ -47341,7 +47544,7 @@ from pipecat.transports.sip.transport import SIPParams, SIPTransport
 
 ### SIPConnection
 
-A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behaviour, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.media_encrypted` reports whether the active call's audio is encrypted with SRTP, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on, and `bridge(other)` and `unbridge()` connect the audio of this connection's call to another connection's call inside the SIP stack (`bridged` reports whether it is). `dial()` takes an optional `display_name`, the name the far end sees beside this side's address on that call. `transport.connection` returns it, including when [`create_transport()`](#creating-the-transport-with-the-runner) built it. Its constructor arguments are plain types; the underlying binding never appears in application code.
+A `SIPConnection` is the SIP endpoint itself: the account (`user@domain` and its credentials), the registration or trunk behavior, the process-wide stack settings, and one call at a time. The transport does not create it, because the connection is also the application's handle on the SIP side of the call: a bot with `auto_answer=False` answers or declines on it (`connection.answer()`, `connection.reject()`), `connection.aor` is the registered address, `connection.media_encrypted` reports whether the active call's audio is encrypted with SRTP, `connection.final_stats` holds the close-time statistics, and `consult_connection()` produces the second leg an attended transfer dials on, and `bridge(other)` and `unbridge()` connect the audio of this connection's call to another connection's call inside the SIP stack (`bridged` reports whether it is). `dial()` takes an optional `display_name`, the name the far end sees beside this side's address on that call. `transport.connection` returns it, including when [`create_transport()`](#creating-the-transport-with-the-runner) built it. Its constructor arguments are plain types; the underlying binding never appears in application code.
 
 One connection serves one transport instance, since the transport binds its handlers to the connection it is given. Connections that share a `user` and `domain` share one registration: an inbound call goes to the first idle connection, and a call that finds every connection busy is refused with 486. Those connections must agree on `transport`, `registrar`, `password`, `auth_user`, `audio_codecs`, `dtmf_mode`, `media_encryption`, and `extra_params`.
 
@@ -47383,7 +47586,7 @@ All parameters are keyword-only. Parameters marked runtime-wide configure the SI
   that does not relay calls to other domains refuses them. To call such a domain
   directly, use a connection with `reg_interval=0` addressed at that domain,
   which needs an address of its own. An account that does not register has no
-  registrar: its calls go to the host in the address dialled. An `outbound=`
+  registrar: its calls go to the host in the address dialed. An `outbound=`
   entry in `extra_params` names the server itself, and `None` then adds nothing.
 </ParamField>
 
@@ -51906,7 +52109,9 @@ become the frames `speech_frames` selects, and DTMF becomes `InputDTMFFrame`.
 
 ## Compatibility
 
-Tested with `pipecat-ai` 1.17 and supported from 1.16. Check the
+`pipecat-siphon` 0.7.8 and later need `pipecat-ai` 1.19 or newer, and are
+tested with 1.19. For `pipecat-ai` 1.16 to 1.18, use `pipecat-siphon` 0.7.7.
+Check the
 [changelog](https://github.com/siphon-project/pipecat-siphon/blob/main/CHANGELOG.md)
 for the latest tested version.
 
@@ -53583,7 +53788,7 @@ Before using AWS Transcribe STT services, you need:
 </ParamField>
 
 <ParamField path="aws_access_key_id" type="str | None" default="None">
-  AWS access key ID. Same fallback behaviour as `api_key`.
+  AWS access key ID. Same fallback behavior as `api_key`.
 </ParamField>
 
 <ParamField path="aws_session_token" type="str | None" default="None">
@@ -56780,6 +56985,104 @@ Built and verified against Pipecat v1.7.0+. Check the [source
 repository](https://github.com/Floe-Labs/pipecat-floe) for the latest tested
 version and changelog.
 
+# Fonada Speech-to-Text
+Source: https://docs.pipecat.ai/api-reference/server/services/stt/fonada.md
+
+Transcribe VAD-delimited speech with FonadaLabs Kapture v3 in a Pipecat pipeline.
+
+## Overview
+
+`FonadaLabsSTTService` uses [FonadaLabs](https://fonada.ai/) Kapture v3 to
+transcribe speech in a Pipecat pipeline. It extends `SegmentedSTTService`:
+Pipecat buffers microphone audio until voice activity detection (VAD) marks the
+end of an utterance, then the service uploads that WAV segment to FonadaLabs.
+Each successful request emits a final `TranscriptionFrame`.
+
+The same community package also provides
+[Fonada text-to-speech](/api-reference/server/services/tts/fonada).
+
+This is **segmented transcription**, not a persistent streaming STT connection.
+The current service does not emit interim transcripts. API failures emit a
+non-fatal `ErrorFrame`.
+
+## Installation
+
+Install the Fonada-maintained community package from its
+[source repository](https://github.com/hiyaa-atFonada/pipecat-fonadalabs):
+
+```bash
+uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"
+```
+
+For the [microphone example](https://github.com/hiyaa-atFonada/pipecat-fonadalabs/blob/main/examples/foundational.py),
+install its optional dependencies as well:
+
+```bash
+uv add "pipecat-fonadalabs[examples] @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"
+```
+
+## Prerequisites
+
+Create a FonadaLabs API key and set `FONADALABS_API_KEY` on your application
+server. Set `FONADALABS_LANGUAGE` to a supported language code if you want a
+default other than English. The service also accepts `api_key=` and `language=`
+constructor arguments. A VAD analyzer must be present in the pipeline so that
+Pipecat can delimit utterances.
+
+## Configuration
+
+| Parameter         | Default                 | Description                                                                        |
+| ----------------- | ----------------------- | ---------------------------------------------------------------------------------- |
+| `api_key`         | `FONADALABS_API_KEY`    | Bearer API key; use a server-side secret.                                          |
+| `language`        | `Language.EN`           | Transcription language; `hi-IN` is sent as `hi`.                                   |
+| `settings`        | `None`                  | Optional `FonadaLabsSTTService.Settings` update, merged with constructor defaults. |
+| `request_timeout` | `30.0`                  | Total seconds allowed per HTTP request.                                            |
+| `max_retries`     | `2`                     | Retries for rate limits and transient failures.                                    |
+| `base_url`        | `https://api.fonada.ai` | API origin.                                                                        |
+
+The service calls `POST /v3/asr/transcribe` once per VAD-completed utterance.
+It retries eligible transient errors and reports other failures through
+`ErrorFrame`. Silence or noise that yields an empty transcript produces no
+transcription frame.
+
+## Pipeline usage
+
+```python
+import os
+
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat_fonadalabs import FonadaLabsSTTService
+
+stt = FonadaLabsSTTService(
+    api_key=os.environ["FONADALABS_API_KEY"],
+    language="hi",
+)
+user_aggregator, _ = LLMContextAggregatorPair(
+    LLMContext(),
+    user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+)
+
+# Supply your microphone-enabled Pipecat transport and transcript consumer.
+pipeline = Pipeline([transport.input(), stt, transcript_consumer, user_aggregator])
+```
+
+For a runnable single-file pipeline with microphone input, final transcript
+logging, and error handling, see the
+[foundational example](https://github.com/hiyaa-atFonada/pipecat-fonadalabs/blob/main/examples/foundational.py).
+
+## Compatibility
+
+The integration has been tested with Pipecat **v1.17.0 and v1.19.0** on Python
+**3.12**. It is maintained by the Fonada team, separately from Pipecat core.
+See the [integration README](https://github.com/hiyaa-atFonada/pipecat-fonadalabs#readme)
+for current compatibility and release information.
+
 # FunASR Speech-to-Text
 Source: https://docs.pipecat.ai/api-reference/server/services/stt/funasr.md
 
@@ -58828,7 +59131,7 @@ stt = MetaSTTService(
 
 ## Notes
 
-- **Endpointing modes**: In the default `ENDPOINTING` mode, the server marks turn boundaries itself, emitting `speechStart`, cumulative partial transcripts, `speechEnd`, and finally `speechComplete` with post-processed text. Those boundaries segment transcripts only: Pipecat's own VAD and turn strategies still decide when the user's turn ends. In `PUSH_TO_TALK` mode, the client controls turn boundaries, and `MetaSTTService` sends none: it streams audio until the session ends. In `DIARIZATION` mode, each final transcript carries Meta's label for its turn's speaker (e.g. `"A"`) in `speaker.label`. A turn with several labels has no `speaker`, and interim transcripts are never labelled.
+- **Endpointing modes**: In the default `ENDPOINTING` mode, the server marks turn boundaries itself, emitting `speechStart`, cumulative partial transcripts, `speechEnd`, and finally `speechComplete` with post-processed text. Those boundaries segment transcripts only: Pipecat's own VAD and turn strategies still decide when the user's turn ends. In `PUSH_TO_TALK` mode, the client controls turn boundaries, and `MetaSTTService` sends none: it streams audio until the session ends. In `DIARIZATION` mode, each final transcript carries Meta's label for its turn's speaker (e.g. `"A"`) in `speaker.label`. A turn with several labels has no `speaker`, and interim transcripts are never labeled.
 - **Audio resampling**: The API accepts only 16 kHz or 24 kHz audio. Audio at 24 kHz is sent unchanged; any other sample rate is resampled to 16 kHz automatically.
 - **Settings updates**: Any settings change except `speaker_format` triggers a reconnection because Meta fixes the session's configuration when it accepts the handshake.
 - **Session duration**: Sessions are capped at 60 minutes. The server closes the socket when a session reaches that limit, and the base class reconnects into a fresh one.
@@ -60267,7 +60570,7 @@ PyAISTTService streams audio to PyAI Hear for STT and returns interim and final 
 ## Installation
 
 ```bash
-uv add pipecat-pyai==0.1.5
+uv add pipecat-pyai==0.1.6
 ```
 
 Python 3.11 to 3.14 is required. The package declares Pipecat `>=1.3.0,<2.0`.
@@ -62744,6 +63047,131 @@ pipeline = Pipeline([
 
 Tested with Pipecat v1.12.0 (`pipecat-ai>=1.8,<2`). Check the [source repository](https://github.com/sprag-ai/pipecat-sprag) for the latest tested version and changelog.
 
+# Suprsonic STT
+Source: https://docs.pipecat.ai/api-reference/server/services/stt/suprsonic.md
+
+SuprsonicSTTService transcribes speech segments with Suprsonic's speech-to-text API, on the same key as Suprsonic TTS and web tools.
+
+## Overview
+
+`SuprsonicSTTService` sends each speech segment to [Suprsonic](https://suprsonic.ai)'s
+speech-to-text endpoint (Deepgram underneath) and pushes the transcript as a
+`TranscriptionFrame`. It extends Pipecat's `SegmentedSTTService`: the
+pipeline's VAD decides where a segment ends, so a VAD analyzer is required.
+A segment that holds no speech yields nothing. The same
+Suprsonic key also pays for [Suprsonic TTS](/api-reference/server/services/tts/suprsonic)
+and the [Suprsonic web tools](/api-reference/server/services/knowledge-retrieval/suprsonic).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/founden-bot/pipecat-suprsonic"
+  >
+    Source code, example, and issues for the Suprsonic integration
+  </Card>
+  <Card
+    title="Demo"
+    icon="play"
+    href="https://github.com/founden-bot/pipecat-suprsonic/blob/main/demo/demo.mp4"
+  >
+    A recorded conversation with an agent running on Suprsonic
+  </Card>
+  <Card
+    title="Suprsonic API Docs"
+    icon="book"
+    href="https://suprsonic.ai/docs/api"
+  >
+    Suprsonic API reference
+  </Card>
+  <Card title="API Keys" icon="key" href="https://suprsonic.ai/get-api-key">
+    Create a Suprsonic API key with free credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-suprsonic
+```
+
+## Prerequisites
+
+1. **Suprsonic account**: Sign up at [Suprsonic](https://suprsonic.ai/get-api-key) (new accounts get free credits)
+2. **API key**: Create a key in the Suprsonic dashboard
+
+### Required Environment Variables
+
+- `SUPRSONIC_API_KEY`: Your Suprsonic API key (or pass `api_key`)
+
+## Configuration
+
+<ParamField path="aiohttp_session" type="aiohttp.ClientSession" required>
+  Shared aiohttp session for the HTTP requests.
+</ParamField>
+
+<ParamField path="api_key" type="str" default="None">
+  Suprsonic API key. Defaults to the `SUPRSONIC_API_KEY` environment variable.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="https://suprsonic.ai/v1">
+  Suprsonic API base URL.
+</ParamField>
+
+<ParamField path="sample_rate" type="int" default="None">
+  Audio sample rate in Hz. If not provided, uses the pipeline's rate.
+</ParamField>
+
+<ParamField path="timeout_secs" type="float" default="30.0">
+  Seconds to wait for one segment's transcript.
+</ParamField>
+
+<ParamField path="min_confidence" type="float" default="None">
+  Drop transcripts the model is less sure of than this (0 to 1). Off by default,
+  since a short segment holding one name can be right at low confidence; set it
+  for noisy audio.
+</ParamField>
+
+<ParamField path="settings" type="SuprsonicSTTService.Settings" default="None">
+  Runtime-configurable settings. See [Settings](#settings) below.
+</ParamField>
+
+### Settings
+
+| Parameter  | Type              | Default       | Description                                               |
+| ---------- | ----------------- | ------------- | --------------------------------------------------------- |
+| `language` | `Language \| str` | `Language.EN` | The spoken language (a `Language` or a tag such as `de`). |
+
+## Usage
+
+```python
+import aiohttp
+
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat_suprsonic import SuprsonicSTTService
+
+async with aiohttp.ClientSession() as session:
+    stt = SuprsonicSTTService(aiohttp_session=session)
+
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+    )
+```
+
+See the [source repository](https://github.com/founden-bot/pipecat-suprsonic) for a complete voice agent.
+
+## Compatibility
+
+Tested with Pipecat v1.18.0. Check the [source repository](https://github.com/founden-bot/pipecat-suprsonic) for the
+latest tested version and changelog.
+
 # Together AI Speech-to-Text
 Source: https://docs.pipecat.ai/api-reference/server/services/stt/together.md
 
@@ -62893,6 +63321,189 @@ pipeline = Pipeline([
 - Together AI's STT service uses an OpenAI-compatible WebSocket protocol for real-time transcription.
 - The service automatically handles reconnection on connection errors.
 - Transcription is committed when `VADUserStoppedSpeakingFrame` is received.
+
+# Trelis Speech-to-Text
+Source: https://docs.pipecat.ai/api-reference/server/services/stt/trelis.md
+
+TrelisSTTService streams PCM audio to Trelis STT over WebSocket with built-in turn detection and live diarization.
+
+## Overview
+
+`TrelisSTTService` connects a Pipecat pipeline to Trelis's streaming transcription WebSocket API (`wss://api.trelis.com/v1/audio/transcriptions/stream`). It emits `InterimTranscriptionFrame` updates as speech arrives and finalized `TranscriptionFrame` outputs on turn end or flush.
+
+Two live models are supported:
+
+- `streaming-transcription` (latest `streaming-transcription-1`): 480 ms causal streaming with built-in turn detection across 20 native and 46 hosted languages (`$0.05/hr`).
+- `streaming-multispeaker-transcription`: live speaker-attributed transcription with diarization for up to 14 speakers (`$0.12/hr`).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis"
+  >
+    Source code, runnable examples, and issue tracker for `pipecat-trelis`
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-trelis/"
+  >
+    The `pipecat-trelis` package on PyPI
+  </Card>
+  <Card title="Trelis API Docs" icon="book" href="https://trelis.com/api/">
+    API reference, supported languages, and live rate card
+  </Card>
+  <Card title="API Keys" icon="key" href="https://console.trelis.com">
+    Create an API key with instant no-card sandbox credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+Install the community-maintained package from PyPI:
+
+```bash
+uv add pipecat-trelis
+```
+
+## Prerequisites
+
+1. Create an account at [console.trelis.com](https://console.trelis.com) to receive instant no-card sandbox credits.
+2. Generate an API key (`tk_live_...`) and review the [live rate card](https://api.trelis.com/v1/pricing).
+
+### Required Environment Variables
+
+- `TRELIS_API_KEY`: Your Trelis API key for authenticating WebSocket sessions.
+
+## Configuration
+
+```python
+from pipecat_trelis import TrelisSTTService, TrelisSTTSettings
+```
+
+### TrelisSTTService
+
+<ParamField path="api_key" type="str | None" default="None">
+  Trelis API key. When `None`, reads the `TRELIS_API_KEY` environment variable.
+  Connection fails with an error frame if neither is set.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="https://api.trelis.com">
+  Trelis API root URL. Converted to `wss://` when opening the transcription
+  stream.
+</ParamField>
+
+<ParamField path="model" type="str | None" default="None">
+  STT model ID: `"streaming-transcription"` (or `"streaming-transcription-1"`)
+  or `"streaming-multispeaker-transcription"`. Defaults to
+  `"streaming-transcription-1"` when omitted.
+</ParamField>
+
+<ParamField path="language" type="Language | str | None" default="None">
+  Optional language hint as a Pipecat `Language` enum or ISO code. `None` or
+  `"auto"` enables automatic language detection.
+</ParamField>
+
+<ParamField path="turn_detection" type="str | None" default="None">
+  Turn detection mode sent to the stream. Defaults to `"auto"` when omitted.
+</ParamField>
+
+<ParamField path="include_fillers" type="bool | None" default="None">
+  Whether to keep spoken filler words in transcripts. Defaults to `True` when
+  omitted.
+</ParamField>
+
+<ParamField path="script" type="str | None" default="None">
+  Optional output script preference. Defaults to `"default"` when omitted.
+</ParamField>
+
+<ParamField path="sample_rate" type="int | None" default="None">
+  Input PCM sample rate in Hz. When `None`, uses the pipeline input sample rate
+  (or `16000` Hz).
+</ParamField>
+
+<ParamField path="encoding" type="str" default="pcm_s16le">
+  Audio encoding sent over the WebSocket stream.
+</ParamField>
+
+<ParamField path="extra_headers" type="dict[str, str] | None" default="None">
+  Additional HTTP headers sent during the WebSocket handshake.
+</ParamField>
+
+<ParamField path="settings" type="TrelisSTTSettings | None" default="None">
+  Runtime-updatable settings object. Values set here take precedence over direct
+  constructor arguments. See [Settings](#settings).
+</ParamField>
+
+<ParamField path="ttfs_p99_latency" type="float | None" default="0.35">
+  Time-to-first-segment p99 latency hint in seconds passed to
+  `WebsocketSTTService`.
+</ParamField>
+
+<ParamField path="keepalive_timeout" type="float | None" default="60.0">
+  Seconds of inactivity before a keepalive ping is sent.
+</ParamField>
+
+<ParamField path="keepalive_interval" type="float" default="20.0">
+  Interval in seconds between keepalive pings.
+</ParamField>
+
+Additional keyword arguments are forwarded to Pipecat's `WebsocketSTTService`.
+
+### Settings
+
+Pass via `settings=TrelisSTTSettings(...)` or update at runtime with `STTUpdateSettingsFrame`. Updating `model` or `language` reconnects the WebSocket; updating `turn_detection`, `include_fillers`, or `script` applies in place.
+
+| Parameter         | Type                      | Default                       | Description                                           |
+| ----------------- | ------------------------- | ----------------------------- | ----------------------------------------------------- |
+| `model`           | `str`                     | `"streaming-transcription-1"` | Trelis STT model identifier.                          |
+| `language`        | `Language \| str \| None` | `None`                        | Language hint, or `None` for automatic detection.     |
+| `turn_detection`  | `str`                     | `"auto"`                      | Server-side turn detection mode.                      |
+| `include_fillers` | `bool`                    | `True`                        | Include spoken filler words in returned transcripts.  |
+| `script`          | `str`                     | `"default"`                   | Output script setting for multilingual transcription. |
+
+## Usage
+
+Configure `TrelisSTTService` in a Pipecat pipeline:
+
+```python
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.transcriptions.language import Language
+from pipecat_trelis import TrelisSTTService, TrelisSTTSettings
+
+stt = TrelisSTTService(
+    api_key=os.getenv("TRELIS_API_KEY"),
+    settings=TrelisSTTSettings(
+        model="streaming-transcription",
+        language=Language.EN,
+        turn_detection="auto",
+        include_fillers=False,
+    ),
+)
+
+worker = PipelineWorker(
+    Pipeline([transport.input(), stt, user_aggregator, llm, tts, transport.output()]),
+    params=PipelineParams(audio_in_sample_rate=16000),
+)
+```
+
+For a complete runnable pipeline combining Trelis STT and TTS, see [`examples/stt_tts_bot.py`](https://github.com/TrelisResearch/trelis-sdk/blob/main/plugins/pipecat-trelis/examples/stt_tts_bot.py).
+
+## Frames
+
+| Direction | Frame                         | Effect                                                                     |
+| --------- | ----------------------------- | -------------------------------------------------------------------------- |
+| Sent to   | `VADUserStoppedSpeakingFrame` | Sends a `finalize` command over the WebSocket to flush the active segment. |
+| Pushed by | `InterimTranscriptionFrame`   | Emitted for `turn.update`, `turn.eager_end`, and `turn.resume` events.     |
+| Pushed by | `TranscriptionFrame`          | Emitted for finalized `turn.end` events, with raw event data in `result`.  |
+
+## Compatibility
+
+Requires Python 3.11+ and `pipecat-ai >= 1.17.0, < 2` (verified on Pipecat `1.19.0`). Check the [source repository](https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis) for changelog and release notes.
 
 # Uplift AI Speech-to-Text
 Source: https://docs.pipecat.ai/api-reference/server/services/stt/upliftai.md
@@ -64150,7 +64761,7 @@ Before using AWS Bedrock LLM services, you need:
 </ParamField>
 
 <ParamField path="aws_secret_key" type="str" default="None">
-  AWS secret access key. Same fallback behaviour as `aws_access_key`.
+  AWS secret access key. Same fallback behavior as `aws_access_key`.
 </ParamField>
 
 <ParamField path="aws_session_token" type="str" default="None">
@@ -69704,6 +70315,118 @@ llm = TogetherLLMService(
 - Together AI hosts a wide variety of open-source models. Model identifiers use the `organization/model-name` format.
 - Together AI fully supports the OpenAI-compatible parameter set inherited from `OpenAILLMService`.
 
+# Aniwaffle Text-to-Speech
+Source: https://docs.pipecat.ai/api-reference/server/services/tts/aniwaffle.md
+
+AniwaffleTTSService streams TTS audio from Waffle models over WebSocket and supports inline emotion and delivery tags.
+
+## Overview
+
+`AniwaffleTTSService` streams speech from [Aniwaffle](https://aniwaffle.com)'s
+Waffle models over WebSocket. Waffle voices are expressive anime voices that you
+direct with inline [voice tags](https://aniwaffle.com/docs/emotion-tags), such as
+`<happy>おかえり！</happy>`. The Aniwaffle team at Narya.ai maintains the
+integration.
+
+<CardGroup cols={2}>
+  <Card
+    title="Streaming API"
+    icon="book"
+    href="https://aniwaffle.com/docs/api-tts-stream"
+  >
+    Aniwaffle's WebSocket text-to-speech reference
+  </Card>
+  <Card
+    title="Example Bot"
+    icon="github"
+    href="https://github.com/NaryaAI/pipecat-aniwaffle/blob/main/examples/foundational.py"
+  >
+    A browser voice conversation over WebRTC
+  </Card>
+</CardGroup>
+
+## Installation
+
+```bash
+uv add "pipecat-aniwaffle @ git+https://github.com/NaryaAI/pipecat-aniwaffle"
+```
+
+## Prerequisites
+
+You need an Aniwaffle account and an [API key](https://aniwaffle.com/app/keys).
+Check the [plan limits](https://aniwaffle.com/pricing) for the sample rates and
+usage terms available to your workspace.
+
+### Required Environment Variables
+
+- `ANIWAFFLE_API_KEY`: Your Aniwaffle API key
+
+## Configuration
+
+<ParamField path="api_key" type="str" required>
+  Aniwaffle API key.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="wss://aniwaffle.com">
+  Aniwaffle host. It receives your API key, so use an official host.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="AniwaffleTTSService.Settings | None"
+  default="None"
+>
+  Runtime-configurable settings. See [Settings](#settings).
+</ParamField>
+
+### Settings
+
+Pass these as `AniwaffleTTSService.Settings(...)`, or update them
+mid-conversation with `TTSUpdateSettingsFrame`. A change applies from the next
+reply. See [Service Settings](/pipecat/fundamentals/service-settings) for
+details.
+
+| Setting    | Type                      | Default                | Description                                                           |
+| ---------- | ------------------------- | ---------------------- | --------------------------------------------------------------------- |
+| `voice`    | `str`                     | `"builtin_voice_051"`  | Voice ID from `GET /v1/voices`. The default voice is Maki.            |
+| `model`    | `str`                     | `"waffle:0.1-preview"` | Model ID from `GET /v1/models`. The default model is Waffle Mono.     |
+| `language` | `Language \| str \| None` | `None`                 | Guides Pipecat's sentence splitting only. It isn't sent to Aniwaffle. |
+
+## Usage
+
+Place the service between the LLM and the transport output:
+
+```python
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat_aniwaffle import AniwaffleTTSService
+
+tts = AniwaffleTTSService(
+    api_key=os.getenv("ANIWAFFLE_API_KEY"),
+    settings=AniwaffleTTSService.Settings(voice="builtin_voice_051"),
+)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+## Compatibility
+
+Requires Python 3.11 or later and `pipecat-ai>=1.18.0,<2`. Last tested with
+Pipecat 1.19.0. See the
+[README](https://github.com/NaryaAI/pipecat-aniwaffle#readme) for models, tags,
+stereo output, and text limits.
+
 # AssemblyAI Text-to-Speech
 Source: https://docs.pipecat.ai/api-reference/server/services/tts/assemblyai.md
 
@@ -70153,7 +70876,7 @@ Before using AWS Polly TTS services, you need:
 </ParamField>
 
 <ParamField path="aws_access_key_id" type="str" default="None">
-  AWS access key ID. Same fallback behaviour as `api_key`.
+  AWS access key ID. Same fallback behavior as `api_key`.
 </ParamField>
 
 <ParamField path="aws_session_token" type="str" default="None">
@@ -73478,6 +74201,87 @@ complete runnable example wiring a WebSocket transport → STT → LLM → TTS.
 Built and verified against Pipecat v1.7.0+. Check the [source
 repository](https://github.com/Floe-Labs/pipecat-floe) for the latest tested
 version and changelog.
+
+# Fonada Text-to-Speech
+Source: https://docs.pipecat.ai/api-reference/server/services/tts/fonada.md
+
+Stream Klone v3 Flash speech from FonadaLabs into a Pipecat pipeline.
+
+## Overview
+
+`FonadaLabsTTSService` uses [FonadaLabs](https://fonada.ai/) Klone v3 Flash to
+synthesize speech for Pipecat. It sends text to the FonadaLabs chunked HTTP
+streaming endpoint and forwards 24 kHz mono PCM audio frames to the pipeline as
+they arrive. This is streamed audio output, so playback can start before the
+whole utterance is generated.
+
+The same community package also provides
+[Fonada speech-to-text](/api-reference/server/services/stt/fonada).
+
+## Installation
+
+Install the Fonada-maintained community package from its
+[source repository](https://github.com/hiyaa-atFonada/pipecat-fonadalabs):
+
+```bash
+uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"
+```
+
+## Prerequisites
+
+Create a FonadaLabs API key and set `FONADALABS_API_KEY` on your application
+server. Choose a catalog voice and set its share ID as `FONADALABS_VOICE_ID`, or
+pass it as `voice_id=`. You can use
+[`fetch_catalog()`](https://github.com/hiyaa-atFonada/pipecat-fonadalabs#choosing-a-language-and-voice)
+to list available voices and languages. The service sends the API key as a Bearer
+token; do not expose it to a browser client.
+
+## Configuration
+
+| Parameter         | Default                 | Description                                                                        |
+| ----------------- | ----------------------- | ---------------------------------------------------------------------------------- |
+| `api_key`         | `FONADALABS_API_KEY`    | Bearer API key.                                                                    |
+| `voice_id`        | `FONADALABS_VOICE_ID`   | Voice share ID used for synthesis.                                                 |
+| `language`        | `Language.EN`           | Language of the input text; `hi-IN` is sent as `hi`.                               |
+| `settings`        | `None`                  | Optional `FonadaLabsTTSService.Settings` update, merged with constructor defaults. |
+| `request_timeout` | `60.0`                  | Total seconds allowed per HTTP request.                                            |
+| `max_retries`     | `2`                     | Retries before any audio is played for rate limits and transient failures.         |
+| `base_url`        | `https://api.fonada.ai` | API origin.                                                                        |
+
+The model is fixed to `klone_v3_flash`. Runtime settings include `voice`,
+`language`, `speed` (0.25–4.0), and `instruct` (a style instruction). The service
+calls `POST /v1/text-to-speech/stream` with multipart form fields and requests
+raw PCM output. It reports failures as non-fatal `ErrorFrame` objects and does
+not retry after audio has started.
+
+## Pipeline usage
+
+```python
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.transcriptions.language import Language
+from pipecat_fonadalabs import FonadaLabsTTSService
+
+tts = FonadaLabsTTSService(
+    api_key=os.environ["FONADALABS_API_KEY"],
+    voice_id=os.environ["FONADALABS_VOICE_ID"],
+    language=Language.HI,
+)
+
+# Supply your application's transport, STT, user aggregator, and LLM.
+pipeline = Pipeline([transport.input(), stt, user_aggregator, llm, tts, transport.output()])
+```
+
+For a runnable voice-agent pipeline using both Fonada services, see the
+[voice-agent example](https://github.com/hiyaa-atFonada/pipecat-fonadalabs/tree/main/examples/voice-agent).
+
+## Compatibility
+
+The integration has been tested with Pipecat **v1.17.0 and v1.19.0** on Python
+**3.12**. It is maintained by the Fonada team, separately from Pipecat core.
+See the [integration README](https://github.com/hiyaa-atFonada/pipecat-fonadalabs#readme)
+for current compatibility and release information.
 
 # Gandr Text-to-Speech
 Source: https://docs.pipecat.ai/api-reference/server/services/tts/gandr.md
@@ -78810,7 +79614,7 @@ PyAITTSService streams PCM audio from PyAI Speak for TTS, using a server-side ke
 ## Installation
 
 ```bash
-uv add pipecat-pyai==0.1.5
+uv add pipecat-pyai==0.1.6
 ```
 
 Python 3.11 to 3.14 is required. The package declares Pipecat `>=1.3.0,<2.0`.
@@ -81465,6 +82269,126 @@ Tested with `pipecat-ai==1.2.0` and `supertonic==1.2.1`. Check the [source
 repository](https://github.com/architjambhule66-debug/pipecat-supertonic) for
 the latest tested version and changelog.
 
+# Suprsonic TTS
+Source: https://docs.pipecat.ai/api-reference/server/services/tts/suprsonic.md
+
+SuprsonicHttpTTSService speaks with Deepgram Aura voices (ElevenLabs as fallback) through Suprsonic's HTTP speech API, as raw PCM.
+
+## Overview
+
+`SuprsonicHttpTTSService` sends each sentence to [Suprsonic](https://suprsonic.ai)'s
+speech endpoint and plays the answer as raw 16-bit mono PCM. Suprsonic speaks with
+Deepgram Aura voices and falls back to ElevenLabs when Deepgram fails
+(`provider="auto"`), or uses one of them only. Audio comes at 8000, 16000 or
+24000 Hz; a pipeline at another rate gets 24000 Hz audio, resampled as it
+plays. The same Suprsonic key also pays for [Suprsonic STT](/api-reference/server/services/stt/suprsonic)
+and the [Suprsonic web tools](/api-reference/server/services/knowledge-retrieval/suprsonic).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/founden-bot/pipecat-suprsonic"
+  >
+    Source code, example, and issues for the Suprsonic integration
+  </Card>
+  <Card
+    title="Demo"
+    icon="play"
+    href="https://github.com/founden-bot/pipecat-suprsonic/blob/main/demo/demo.mp4"
+  >
+    A recorded conversation with an agent running on Suprsonic
+  </Card>
+  <Card
+    title="Suprsonic API Docs"
+    icon="book"
+    href="https://suprsonic.ai/docs/api"
+  >
+    Suprsonic API reference
+  </Card>
+  <Card title="API Keys" icon="key" href="https://suprsonic.ai/get-api-key">
+    Create a Suprsonic API key with free credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-suprsonic
+```
+
+## Prerequisites
+
+1. **Suprsonic account**: Sign up at [Suprsonic](https://suprsonic.ai/get-api-key) (new accounts get free credits)
+2. **API key**: Create a key in the Suprsonic dashboard
+
+### Required Environment Variables
+
+- `SUPRSONIC_API_KEY`: Your Suprsonic API key (or pass `api_key`)
+
+## Configuration
+
+<ParamField path="aiohttp_session" type="aiohttp.ClientSession" required>
+  Shared aiohttp session for the HTTP requests.
+</ParamField>
+
+<ParamField path="api_key" type="str" default="None">
+  Suprsonic API key. Defaults to the `SUPRSONIC_API_KEY` environment variable.
+</ParamField>
+
+<ParamField path="provider" type="str" default="auto">
+  `auto` (Deepgram Aura, then ElevenLabs), `deepgram` or `elevenlabs`.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="https://suprsonic.ai/v1">
+  Suprsonic API base URL.
+</ParamField>
+
+<ParamField path="sample_rate" type="int" default="None">
+  Output sample rate in Hz. If not provided, uses the pipeline's rate.
+</ParamField>
+
+<ParamField path="timeout_secs" type="float" default="30.0">
+  Seconds to wait for one sentence's audio.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="SuprsonicHttpTTSService.Settings"
+  default="None"
+>
+  Runtime-configurable settings. See [Settings](#settings) below.
+</ParamField>
+
+### Settings
+
+| Parameter | Type  | Default              | Description                                                                          |
+| --------- | ----- | -------------------- | ------------------------------------------------------------------------------------ |
+| `voice`   | `str` | `"aura-2-thalia-en"` | A Deepgram Aura voice model, or an ElevenLabs voice ID with `provider="elevenlabs"`. |
+
+## Usage
+
+```python
+import aiohttp
+
+from pipecat_suprsonic import SuprsonicHttpTTSService
+
+async with aiohttp.ClientSession() as session:
+    tts = SuprsonicHttpTTSService(
+        aiohttp_session=session,
+        settings=SuprsonicHttpTTSService.Settings(voice="aura-2-thalia-en"),
+    )
+```
+
+See the [source repository](https://github.com/founden-bot/pipecat-suprsonic) for a complete voice agent.
+
+## Compatibility
+
+Tested with Pipecat v1.18.0. Check the [source repository](https://github.com/founden-bot/pipecat-suprsonic) for the
+latest tested version and changelog.
+
 # Together AI Text-to-Speech
 Source: https://docs.pipecat.ai/api-reference/server/services/tts/together.md
 
@@ -81619,6 +82543,159 @@ pipeline = Pipeline([
 - Together AI TTS streams audio at 24 kHz. The service outputs 24 kHz signed 16-bit mono PCM; the transport layer resamples to the pipeline's configured rate if needed.
 - The service supports interruption handling and automatically clears the text buffer when interrupted.
 - Audio is streamed incrementally via WebSocket deltas for low-latency synthesis.
+
+# Trelis Text-to-Speech
+Source: https://docs.pipecat.ai/api-reference/server/services/tts/trelis.md
+
+TrelisTTSService streams mono PCM16 audio from Trelis TTS across English, European, and Egyptian Arabic voices.
+
+## Overview
+
+`TrelisTTSService` streams synthesized mono PCM16 audio from Trelis's HTTP speech endpoint (`POST /v1/audio/speech`). It extends Pipecat's `TTSService`, emitting TTFB and character usage metrics and automatically matching the pipeline output sample rate.
+
+Three live models are supported (`$0.25/hr` of generated audio):
+
+- `streaming-text-to-speech-en`: 24 kHz English streaming TTS with voices `aoife`, `conor`, `claire`, `hannah`, `oliver`, `maya`, `ethan`, `arjun`, or `default`.
+- `tts` (alias `multilingual-eu-tts`): 48 kHz multilingual European TTS (`en`, `fr`, `es`, `de`, `it`, `pt`, `nl`).
+- `tts-egyptian`: 48 kHz Egyptian Arabic TTS.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis"
+  >
+    Source code, runnable examples, and issue tracker for `pipecat-trelis`
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-trelis/"
+  >
+    The `pipecat-trelis` package on PyPI
+  </Card>
+  <Card title="Trelis API Docs" icon="book" href="https://trelis.com/api/">
+    API reference, voice presets, and live rate card
+  </Card>
+  <Card title="API Keys" icon="key" href="https://console.trelis.com">
+    Create an API key with instant no-card sandbox credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+Install the community-maintained package from PyPI:
+
+```bash
+uv add pipecat-trelis
+```
+
+## Prerequisites
+
+1. Create an account at [console.trelis.com](https://console.trelis.com) to receive instant no-card sandbox credits.
+2. Generate an API key (`tk_live_...`) and review the [live rate card](https://api.trelis.com/v1/pricing).
+
+### Required Environment Variables
+
+- `TRELIS_API_KEY`: Your Trelis API key for authenticating speech synthesis requests.
+
+## Configuration
+
+```python
+from pipecat_trelis import TrelisTTSService, TrelisTTSSettings
+```
+
+### TrelisTTSService
+
+<ParamField path="api_key" type="str | None" default="None">
+  Trelis API key. When `None`, reads the `TRELIS_API_KEY` environment variable.
+  Emits an `ErrorFrame` on synthesis if neither is set.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="https://api.trelis.com">
+  Trelis API root URL.
+</ParamField>
+
+<ParamField path="model" type="str | None" default="None">
+  TTS model ID (`"streaming-text-to-speech-en"`, `"tts"`, or `"tts-egyptian"`,
+  plus supported aliases). Defaults to `"multilingual-eu-tts"` when omitted.
+</ParamField>
+
+<ParamField path="voice" type="str | None" default="None">
+  Voice preset identifier. Defaults to `"default"` when omitted.
+</ParamField>
+
+<ParamField path="language" type="Language | str | None" default="None">
+  Optional ISO-639-1 language hint or Pipecat `Language` enum. When `None`,
+  omitted from the request body.
+</ParamField>
+
+<ParamField path="response_format" type="str | None" default="None">
+  Audio format requested from `/v1/audio/speech`. Defaults to `"pcm"` when
+  omitted.
+</ParamField>
+
+<ParamField path="sample_rate" type="int | None" default="None">
+  Optional pipeline output sample rate in Hz. When `None`, Pipecat uses the
+  pipeline output rate and resamples from the model's native rate (`24000` Hz
+  for `streaming-text-to-speech-en`, `48000` Hz for `tts` and `tts-egyptian`).
+</ParamField>
+
+<ParamField path="http_client" type="httpx.AsyncClient | None" default="None">
+  Optional caller-managed `httpx.AsyncClient`. When `None`, the service creates
+  and closes its own client automatically.
+</ParamField>
+
+<ParamField path="settings" type="TrelisTTSSettings | None" default="None">
+  Runtime-updatable settings object. Values set here take precedence over direct
+  constructor arguments. See [Settings](#settings).
+</ParamField>
+
+Additional keyword arguments are forwarded to Pipecat's `TTSService`.
+
+### Settings
+
+Pass via `settings=TrelisTTSSettings(...)` or update at runtime with `TTSUpdateSettingsFrame`:
+
+| Parameter         | Type                      | Default                 | Description                                  |
+| ----------------- | ------------------------- | ----------------------- | -------------------------------------------- |
+| `model`           | `str`                     | `"multilingual-eu-tts"` | Trelis TTS model identifier or alias.        |
+| `voice`           | `str`                     | `"default"`             | Voice preset identifier.                     |
+| `language`        | `Language \| str \| None` | `None`                  | Optional ISO-639-1 language hint.            |
+| `response_format` | `str`                     | `"pcm"`                 | Output audio encoding (`"pcm"` for streams). |
+
+## Usage
+
+Configure `TrelisTTSService` with English streaming voices in a Pipecat pipeline:
+
+```python
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat_trelis import TrelisTTSService, TrelisTTSSettings
+
+tts = TrelisTTSService(
+    api_key=os.getenv("TRELIS_API_KEY"),
+    settings=TrelisTTSSettings(
+        model="streaming-text-to-speech-en",
+        voice="aoife",
+    ),
+)
+
+worker = PipelineWorker(
+    Pipeline([transport.input(), stt, user_aggregator, llm, tts, transport.output()]),
+    params=PipelineParams(audio_out_sample_rate=24000),
+)
+```
+
+For multilingual European or Egyptian Arabic synthesis (`tts` or `tts-egyptian`), set `audio_out_sample_rate=48000` to match the native output rate without resampling, or let Pipecat resample to your transport rate.
+
+For a complete runnable pipeline, see [`examples/stt_tts_bot.py`](https://github.com/TrelisResearch/trelis-sdk/blob/main/plugins/pipecat-trelis/examples/stt_tts_bot.py).
+
+## Compatibility
+
+Requires Python 3.11+ and `pipecat-ai >= 1.17.0, < 2` (verified on Pipecat `1.19.0`). Check the [source repository](https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis) for changelog and release notes.
 
 # Pipecat TTS Cache
 Source: https://docs.pipecat.ai/api-reference/server/services/tts/tts-cache.md
@@ -83525,6 +84602,11 @@ This integration talks to a model you run yourself. It needs no third-party acco
   Root URL of the ZONOS3 server.
 </ParamField>
 
+<ParamField path="access_token" type="str" default="None">
+  Bearer token for a server started with `ZONOS3_ACCESS_TOKEN`. Sent on every
+  request to the server.
+</ParamField>
+
 <ParamField path="aiohttp_session" type="aiohttp.ClientSession" default="None">
   Optional caller-managed session. If not provided, the service creates and
   closes its own.
@@ -83571,17 +84653,27 @@ This integration talks to a model you run yourself. It needs no third-party acco
 
 Both services share one `Settings` class. Set it at construction or send a delta with `TTSUpdateSettingsFrame`; omitted fields keep their values. A field left at `None` is not sent, so the server or runtime default applies.
 
-| Parameter                | Type              | Default | Description                                                                                                                                                                                                                                                                                                |
-| ------------------------ | ----------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `voice`                  | `str`             | `None`  | HTTP service: a speaker ID, or a case-insensitive substring of a speaker label from the server's `GET /v2/speakers`. If not set, uses the first speaker the server lists. Local service: a preset name from `voices_dir`, or a path ending in `.npy`. If not set, uses the runtime's default conditioning. |
-| `language`               | `Language \| str` | `en_us` | A Pipecat `Language` or a ZONOS3 code such as `en_gb`, `ar`, or `cmn`. See the [ZONOS3-Mini docs](https://github.com/Zyphra/ZONOS3-Mini) for supported languages.                                                                                                                                          |
-| `seed`                   | `int \| None`     | `None`  | Sampling seed.                                                                                                                                                                                                                                                                                             |
-| `temperature`            | `float \| None`   | `None`  | Sampling temperature.                                                                                                                                                                                                                                                                                      |
-| `top_k`                  | `int \| None`     | `None`  | Number of candidates kept for top-k sampling.                                                                                                                                                                                                                                                              |
-| `top_p`                  | `float \| None`   | `None`  | Nucleus sampling threshold.                                                                                                                                                                                                                                                                                |
-| `repetition_penalty`     | `float \| None`   | `None`  | Penalty for repeating recent tokens.                                                                                                                                                                                                                                                                       |
-| `silence_prefill_frames` | `int \| None`     | `None`  | Number of silence frames to prefill. `0` disables prefill.                                                                                                                                                                                                                                                 |
-| `start_immediately`      | `bool \| None`    | `None`  | Requests early speech on checkpoints with a start marker.                                                                                                                                                                                                                                                  |
+| Parameter                | Type                                 | Default | Description                                                                                                                                                                                                                                                                                                |
+| ------------------------ | ------------------------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `voice`                  | `str`                                | `None`  | HTTP service: a speaker ID, or a case-insensitive substring of a speaker label from the server's `GET /v2/speakers`. If not set, uses the first speaker the server lists. Local service: a preset name from `voices_dir`, or a path ending in `.npy`. If not set, uses the runtime's default conditioning. |
+| `voice_audio`            | `str \| Path \| None`                | `None`  | Path to a clip of the voice to clone. Takes precedence over `voice`.                                                                                                                                                                                                                                       |
+| `speaker_mode`           | `"embedding" \| "reference" \| None` | `None`  | How the model uses the voice. `"reference"` follows the clip itself; `"embedding"` uses a compact voice summary and needs less server memory.                                                                                                                                                              |
+| `language`               | `Language \| str`                    | `en_us` | A Pipecat `Language` or a ZONOS3 code such as `en_gb`, `ar`, or `cmn`. See the [ZONOS3-Mini docs](https://github.com/Zyphra/ZONOS3-Mini) for supported languages.                                                                                                                                          |
+| `seed`                   | `int \| None`                        | `None`  | Sampling seed.                                                                                                                                                                                                                                                                                             |
+| `temperature`            | `float \| None`                      | `None`  | Sampling temperature.                                                                                                                                                                                                                                                                                      |
+| `top_k`                  | `int \| None`                        | `None`  | Number of candidates kept for top-k sampling.                                                                                                                                                                                                                                                              |
+| `top_p`                  | `float \| None`                      | `None`  | Nucleus sampling threshold.                                                                                                                                                                                                                                                                                |
+| `repetition_penalty`     | `float \| None`                      | `None`  | Penalty for repeating recent tokens.                                                                                                                                                                                                                                                                       |
+| `silence_prefill_frames` | `int \| None`                        | `None`  | Number of silence frames to prefill. `0` disables prefill.                                                                                                                                                                                                                                                 |
+| `start_immediately`      | `bool \| None`                       | `None`  | Requests early speech on checkpoints with a start marker.                                                                                                                                                                                                                                                  |
+| `speaking_rate`          | `float \| None`                      | `None`  | Speaking rate in UTF-8 bytes per second. Try `10` for slow and `22` for fast speech.                                                                                                                                                                                                                       |
+| `controls`               | `dict[str, float] \| None`           | `None`  | Emotion and style controls with their strengths, such as `{"mood.valence": 3.2}`. An update replaces the whole mapping.                                                                                                                                                                                    |
+| `steer_hold`             | `float \| None`                      | `None`  | Fraction (0 to 1) of the control strength kept after the start of an utterance. `1` keeps it constant.                                                                                                                                                                                                     |
+| `laci`                   | `bool \| None`                       | `None`  | Guards against skipped or invented words. Needs a server started with `LACI_ALL=1`.                                                                                                                                                                                                                        |
+| `min_p`                  | `float \| None`                      | `None`  | Drops tokens below this fraction of the most likely token's probability.                                                                                                                                                                                                                                   |
+| `repetition_window`      | `int \| None`                        | `None`  | Number of recent audio frames the repetition penalty looks at.                                                                                                                                                                                                                                             |
+| `repetition_codebooks`   | `int \| None`                        | `None`  | Number of codebooks the repetition penalty covers.                                                                                                                                                                                                                                                         |
+| `max_tokens`             | `int \| None`                        | `None`  | Maximum number of audio frames to generate.                                                                                                                                                                                                                                                                |
 
 ## Usage
 
@@ -83621,6 +84713,30 @@ await worker.queue_frame(
 )
 ```
 
+### Cloning a voice
+
+Point `voice_audio` at a recording of the voice:
+
+```python
+tts = Zonos3TTSService(
+    settings=Zonos3TTSService.Settings(voice_audio="reference.wav"),
+)
+```
+
+The service uploads the clip once and reuses it. You can switch voices mid-conversation with `TTSUpdateSettingsFrame`; set `voice_audio=None` to go back to `voice`.
+
+### Changing emotion and style
+
+```python
+await worker.queue_frame(
+    TTSUpdateSettingsFrame(
+        delta=Zonos3TTSService.Settings(controls={"mood.valence": 3.2, "mood.arousal": 3.2})
+    )
+)
+```
+
+The server lists its controls at `GET /v2/controls`. Controls that change the voice itself, such as `identity.gender`, also need `speaker_mode="embedding"`. Set `controls=None` to clear them.
+
 ### Running the model in process
 
 Use `Zonos3LocalTTSService` in the same pipeline position. `voices_dir` points at the voice presets that ship with ZONOS3-Mini:
@@ -83641,11 +84757,14 @@ See the [source repository](https://github.com/yassienashrafwasfy/pipecat-zonos3
 
 - **Unknown voice**: An HTTP voice that matches no speaker ID or label produces an `ErrorFrame` listing the labels available on that server. The service caches the speaker list for its lifetime.
 - **Interruptions**: Pipecat stops playback and drops the HTTP response when the user interrupts. The sgl server has no generation abort and finishes the interrupted request on the server. The local service stops synthesis at its next audio callback.
+- **sgl on 24 GB GPUs**: Start the server with `servers/sgl/scripts/serve.sh --memory-ratio 0.15`. The default runs out of memory on an NVIDIA L4. Send one request before users connect, because the first one loads the reference encoder (about 24 seconds on an L4).
+- **mlx**: Install `ffmpeg` so the server can read compressed clips such as MP3.
+- **Local service**: `controls`, `steer_hold` below 1, and `laci=True` produce an `ErrorFrame`, because the in-process runtime does not load the files they need.
 - **Loading the local model**: The first load downloads the checkpoint and can outlast Pipecat's pipeline start timeout. Await `tts.preload()` before running the pipeline.
 
 ## Compatibility
 
-Tested with Pipecat v1.18.0. Check the [source repository](https://github.com/yassienashrafwasfy/pipecat-zonos3) for the latest tested version and changelog.
+Tested with Pipecat v1.18.0 and v1.19.0. Check the [source repository](https://github.com/yassienashrafwasfy/pipecat-zonos3) for the latest tested version and changelog.
 
 # Zoom AI Text-to-Speech
 Source: https://docs.pipecat.ai/api-reference/server/services/tts/zoom-ai.md
@@ -88186,6 +89305,194 @@ Pipecat-driven turns (`turn_detection=False`) are not supported. Audio is
   </Card>
 </CardGroup>
 
+# Trelis Voice Agent (cascaded)
+Source: https://docs.pipecat.ai/api-reference/server/services/s2s/trelis.md
+
+TrelisRealtimeLLMService connects Pipecat to Trelis Voice Agent (cascaded), a speech-to-speech service with tool calling and barge-in.
+
+## Overview
+
+`TrelisRealtimeLLMService` connects a Pipecat pipeline to **Trelis Voice Agent (cascaded)** (`cascade`, English-only preview, `$0.90/hr` connected) over a single WebSocket (`wss://api.trelis.com/v1/duplex/speech`). The service listens, detects caller turns, replies with speech, runs registered tools, and stops playback when the caller interrupts, replacing separate STT, LLM, TTS, VAD, and turn-detection services.
+
+<Note>
+  `cascade` is the English-only preview of Trelis Voice Agent (cascaded); a
+  Duplex voice agent will follow separately. Check the [Trelis Voice Agent
+  guide](https://trelis.com/api/voice-agent/) and [live rate
+  card](https://api.trelis.com/v1/pricing) for current voices, terms, and
+  pricing.
+</Note>
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis"
+  >
+    Source code, examples, and issue tracker for `pipecat-trelis`
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-trelis/"
+  >
+    The `pipecat-trelis` package on PyPI
+  </Card>
+  <Card
+    title="Voice Agent Guide"
+    icon="book"
+    href="https://trelis.com/api/voice-agent/"
+  >
+    Voice presets, protocol behavior, and pricing
+  </Card>
+  <Card title="API Keys" icon="key" href="https://console.trelis.com">
+    Create an API key with instant no-card sandbox credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+Install the community-maintained package from PyPI:
+
+```bash
+uv add pipecat-trelis
+```
+
+## Prerequisites
+
+1. Create an account at [console.trelis.com](https://console.trelis.com) to receive instant no-card sandbox credits.
+2. Generate an API key (`tk_live_...`) and review the [live rate card](https://api.trelis.com/v1/pricing).
+
+### Required Environment Variables
+
+- `TRELIS_API_KEY`: Your Trelis API key for authenticating realtime voice agent sessions.
+
+## Configuration
+
+```python
+from pipecat_trelis import (
+    TrelisRealtimeLLMService,
+    TrelisRealtimeLLMSettings,
+    TrelisVoiceAgentError,
+)
+```
+
+### TrelisRealtimeLLMService
+
+<ParamField path="api_key" type="str | None" default="None">
+  Trelis API key. When `None`, reads the `TRELIS_API_KEY` environment variable.
+  Raises `TrelisVoiceAgentError` when opening a call if neither is set.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="https://api.trelis.com">
+  Trelis API root URL.
+</ParamField>
+
+<ParamField path="greeting" type="str | None" default="None">
+  Optional opening line the agent speaks as soon as the call starts. Without a
+  greeting, the agent waits for the caller unless the initial context ends with
+  a user message.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="TrelisRealtimeLLMSettings | None"
+  default="None"
+>
+  Session settings (`model`, `system_instruction`, `voice`, and `language`).
+  Fixed once the call starts. See [Settings](#settings).
+</ParamField>
+
+Additional keyword arguments are forwarded to Pipecat's `LLMService`.
+
+### Settings
+
+Passed via `settings=TrelisRealtimeLLMService.Settings(...)` (or `TrelisRealtimeLLMSettings(...)`). Settings, instructions, and tools are locked when the call opens.
+
+| Parameter            | Type                      | Default     | Description                                                                   |
+| -------------------- | ------------------------- | ----------- | ----------------------------------------------------------------------------- |
+| `model`              | `str`                     | `"cascade"` | Cascaded voice agent model ID (`"cascade"`, English-only preview).            |
+| `system_instruction` | `str \| None`             | `None`      | System instructions for the agent. Combined with any leading system message.  |
+| `voice`              | `str \| None`             | `None`      | Output voice preset (for example `"maya"` or `"aoife"`). `None` uses default. |
+| `language`           | `Language \| str \| None` | `"en"`      | Session language code (`"en"` for the English-only `cascade` preview).        |
+
+## Usage
+
+Connect `TrelisRealtimeLLMService` with tool calling and a greeting in a Pipecat pipeline:
+
+```python
+import os
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import LLMRunFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+)
+from pipecat.services.llm_service import FunctionCallParams
+from pipecat.workers.runner import WorkerRunner
+from pipecat_trelis import TrelisRealtimeLLMService
+
+
+async def find_order(params: FunctionCallParams):
+    await params.result_callback({"status": "shipped", "arrives": "Thursday"})
+
+
+async def run_agent(transport):
+    agent = TrelisRealtimeLLMService(
+        api_key=os.getenv("TRELIS_API_KEY"),
+        greeting="Hello, how can I help with your order today?",
+        settings=TrelisRealtimeLLMService.Settings(
+            system_instruction="You answer questions about orders. Be brief.",
+            voice="maya",
+        ),
+    )
+    agent.register_function("find_order", find_order)
+
+    order_tool = FunctionSchema(
+        name="find_order",
+        description="Look up an order by ID.",
+        properties={"order_id": {"type": "string"}},
+        required=["order_id"],
+    )
+    context = LLMContext(tools=ToolsSchema(standard_tools=[order_tool]))
+    aggregators = LLMContextAggregatorPair(context)
+    worker = PipelineWorker(
+        Pipeline(
+            [
+                transport.input(),
+                aggregators.user(),
+                agent,
+                transport.output(),
+                aggregators.assistant(),
+            ]
+        )
+    )
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        await worker.queue_frame(LLMRunFrame())
+
+    runner = WorkerRunner()
+    await runner.add_workers(worker)
+    await runner.run()
+```
+
+## Notes
+
+- **No local VAD**: The server handles speech detection, turn-taking, and barge-in, so configure no local VAD analyzer in the pipeline.
+- **Echo cancellation required**: The caller's transport or device must cancel echo so the agent does not hear its own output and interrupt itself.
+- **Prompting after call start**: Queue `LLMMessagesAppendFrame` with `run_llm=True` to trigger speech mid-call. `TTSSpeakFrame` has no effect.
+- **Fixed session configuration**: Instructions, voice, and tools are fixed once the first `LLMContextFrame` starts the call.
+- **Tool limits**: Each tool call has 30 seconds to return a single final result, and tool output past 32,768 characters is truncated.
+- **Connection errors**: If all capacity is busy, the plugin retries three times and then reports an error with code `backend_unavailable`. A dropped call ends with `TrelisVoiceAgentError` and does not automatically reconnect.
+
+## Compatibility
+
+Requires Python 3.11+ and `pipecat-ai >= 1.17.0, < 2` (verified on Pipecat `1.19.0`). Check the [source repository](https://github.com/TrelisResearch/trelis-sdk/tree/main/plugins/pipecat-trelis) for changelog and release notes.
+
 # Ultravox Realtime
 Source: https://docs.pipecat.ai/api-reference/server/services/s2s/ultravox.md
 
@@ -88461,6 +89768,191 @@ await worker.queue_frame(
 - **Tools with agents**: When using `AgentInputParams`, tools are configured on the agent itself. Use `one_shot_selected_tools` only with `OneShotInputParams`.
 - **Async tool support**: Functions registered with `cancel_on_interruption=False` are supported. When an async function is invoked, Ultravox ships a placeholder `client_tool_result` immediately to unfreeze the conversation (since Ultravox's API freezes between tool invocation and result). The actual result is injected as user-side text once the tool completes. Intermediate results (`is_final=False`) are injected as user-side text too.
 - **No user turn frames**: The service emits no `UserStartedSpeakingFrame` or `UserStoppedSpeakingFrame`, so processors that depend on them (RTVI user speech events, `UserIdleController`, user mute strategies) don't activate unless you add a `vad_analyzer` to `LLMUserAggregatorParams`.
+
+# uRun Voice Agent
+Source: https://docs.pipecat.ai/api-reference/server/services/s2s/urun.md
+
+Speech-to-speech with UrunRealtimeVoiceService: one uRun WebSocket session detects turns, calls tools, and speaks each reply.
+
+## Overview
+
+`UrunRealtimeVoiceService` connects a Pipecat pipeline to uRun's `voice-agent`
+realtime session, which takes the user's speech and returns the agent's spoken
+reply in place of separate STT, LLM, and TTS services. It extends
+[`OpenAIRealtimeLLMService`](/api-reference/server/services/s2s/openai), so
+function calling and context aggregation work as they do there.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/urun-sh/urun-pipecat"
+  >
+    Source code, README, changelog, and issues
+  </Card>
+  <Card
+    title="Example Bot"
+    icon="play"
+    href="https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-bot.py"
+  >
+    A single-file voice agent with a tool, on Pipecat's development runner
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/urun-pipecat/"
+  >
+    Releases and installation metadata
+  </Card>
+  <Card
+    title="uRun Pipecat Guide"
+    icon="book"
+    href="https://docs.urun.sh/docs/voice/integrate-with-pipecat"
+  >
+    uRun's guide to the voice agent in Pipecat
+  </Card>
+</CardGroup>
+
+## Installation
+
+```bash
+uv add urun-pipecat
+```
+
+## Prerequisites
+
+- A uRun account and API key: create a key at
+  [console.urun.sh](https://console.urun.sh/settings/api-keys).
+
+### Required Environment Variables
+
+- `URUN_API_KEY`: your uRun API key
+
+## Configuration
+
+```python
+from urun_pipecat import UrunRealtimeVoiceService
+```
+
+### UrunRealtimeVoiceService
+
+<ParamField path="api_key" type="str | None" default="None">
+  uRun API key. When `None`, the service reads `URUN_API_KEY`. Raises
+  `ValueError` at construction when neither is set.
+</ParamField>
+
+<ParamField
+  path="base_url"
+  type="str"
+  default="wss://inference.urun.sh/v1/realtime"
+>
+  WebSocket URL of the realtime endpoint. Override it to target another uRun
+  deployment.
+</ParamField>
+
+<ParamField path="model" type="str" default="voice-agent">
+  Model the session is bound to when it connects. A runtime settings update that
+  changes the model is not applied.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="UrunRealtimeVoiceService.Settings | None"
+  default="None"
+>
+  Session settings: the same fields as `OpenAIRealtimeLLMService.Settings`, such
+  as `system_instruction` and `session_properties`.
+</ParamField>
+
+<ParamField
+  path="session_events"
+  type="Callable[[str, str | None], None] | None"
+  default="None"
+>
+  Called with `("queued", reason)` while the session waits for capacity,
+  `("ready", None)` once it accepts audio, and `("failed", reason)` when it is
+  refused. It runs on the service's receive task, so it must not block.
+</ParamField>
+
+<ParamField path="transcript_preview" type="bool" default="False">
+  Push interim transcripts of the user's utterance in progress as
+  `InterimTranscriptionFrame`s. Requires input transcription in
+  `session_properties`.
+</ParamField>
+
+## Usage
+
+### Build a Voice Agent With a Tool
+
+Put the service between the transport's input and output. Tools passed in
+`session_properties` can be called from the first turn:
+
+```python
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+)
+from pipecat.services.llm_service import FunctionCallParams
+from pipecat.services.openai.realtime.events import SessionProperties
+
+from urun_pipecat import UrunRealtimeVoiceService
+
+
+async def get_weather(params: FunctionCallParams, city: str):
+    """Get the current weather for a city.
+
+    Args:
+        city: The city, e.g. "Paris".
+    """
+    await params.result_callback({"city": city, "weather": "sunny, 21 degrees"})
+
+
+voice = UrunRealtimeVoiceService(
+    settings=UrunRealtimeVoiceService.Settings(
+        system_instruction="You are a friendly voice assistant. Keep replies short.",
+        session_properties=SessionProperties(
+            tools=ToolsSchema(standard_tools=[get_weather])
+        ),
+    ),
+)
+voice.register_direct_function(get_weather)
+
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(LLMContext())
+pipeline = Pipeline(
+    [
+        transport.input(),
+        user_aggregator,
+        voice,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+## Notes
+
+- **No local VAD**: The session detects the user's turns itself and ends a turn
+  after 500 ms of silence, so the pipeline needs no VAD analyzer.
+- **The user speaks first**: The session starts every response itself, so an
+  `LLMRunFrame` does not make the bot greet the user.
+- **Interruptions**: Speaking over the bot stops its reply about 0.34 s after
+  the user starts (median). The transcript of a cut reply still holds the whole
+  reply, including the words that were never played.
+- **Audio format**: The session takes 24 kHz mono audio. The service resamples
+  input captured at another rate.
+- **Tools on the context**: Tools set on the `LLMContext` are sent after the
+  first context frame and replace the tools in `session_properties`.
+- **Session queue**: A new session can wait for capacity before it starts. Use
+  `session_events` to show that it is queued.
+
+## Compatibility
+
+Requires Python 3.11 or later and `pipecat-ai` 1.11 or later, below 2. Tested
+with Pipecat 1.11.0 and 1.18.0. See the
+[changelog](https://github.com/urun-sh/urun-pipecat/blob/main/CHANGELOG.md) for
+the versions the latest release supports.
 
 # Zoom AI Voice Agent
 Source: https://docs.pipecat.ai/api-reference/server/services/s2s/zoom-ai.md
@@ -89109,6 +90601,128 @@ image_gen = GoogleImageGenService(
 - **Sequential generation**: When `number_of_images` is greater than 1, each image is generated in a separate request, processed one after another.
 - **No HTTP session needed**: Google returns image data directly in the API response, so no separate HTTP session is required for downloading.
 - **Metrics support**: Google image generation supports TTFB metrics tracking.
+
+# GMI Cloud Image Generation
+Source: https://docs.pipecat.ai/api-reference/server/services/image-generation/gmicloud.md
+
+GmicloudImageGenService generates images in Pipecat pipelines through GMI Cloud's request-queue API.
+
+## Overview
+
+`GmicloudImageGenService` generates images from text prompts through
+[GMI Cloud](https://www.gmicloud.ai)'s request-queue API. It handles
+synchronous media URLs, inline base64 image data, and queued requests
+that complete through polling.
+
+Five text-to-image models were verified working live on 2026-11-27:
+`seedream-5.0-pro`, `gemini-2.5-flash-image`,
+`gemini-3-pro-image-preview`, `gemini-3.1-flash-image-preview`, and
+`gpt-image-2-generate`. The source repository records the full
+40-model check in MODELS.md, including queued and failed models.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/Jayanng/pipecat-gmicloud-image"
+  >
+    Source code, examples, and issues for the GMI Cloud integration
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-gmicloud-image/"
+  >
+    The `pipecat-gmicloud-image` package on PyPI
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from
+`pipecat-ai`:
+
+```bash
+uv add pipecat-gmicloud-image
+```
+
+## Prerequisites
+
+1. Create a GMI Cloud account.
+2. Create an API key in the GMI Cloud console.
+3. Set `GMI_CLOUD_API_KEY` in your environment.
+
+## Configuration
+
+<ParamField path="api_key" type="str" required>
+  GMI Cloud API key.
+</ParamField>
+
+<ParamField path="aiohttp_session" type="aiohttp.ClientSession" required>
+  Shared HTTP client session used for GMI Cloud API requests and image downloads.
+</ParamField>
+
+<ParamField path="url" type="str" default="https://console.gmicloud.ai">
+  GMI Cloud console API base URL.
+</ParamField>
+
+<ParamField path="poll_interval_secs" type="float" default="10.0">
+  Seconds between status polls for queued requests.
+</ParamField>
+
+<ParamField path="poll_attempts" type="int" default="60">
+  Maximum status polls before giving up.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="GmicloudImageGenService.Settings"
+  default="None"
+>
+  Runtime-configurable generation settings. See [Settings](#settings) below.
+</ParamField>
+
+### Settings
+
+Runtime-configurable settings passed via the `settings` constructor argument
+using `GmicloudImageGenService.Settings(...)`.
+
+| Parameter       | Type   | Default              | Description                                       |
+| --------------- | ------ | -------------------- | ------------------------------------------------- |
+| `model`         | `str`  | `"seedream-5.0-pro"` | GMI Cloud image model id.                         |
+| `size`          | `str`  | `"2560x1440"`        | Default model only: output size.                  |
+| `output_format` | `str`  | `"png"`              | Default model only: `png` or `jpeg`.              |
+| `max_images`    | `int`  | `1`                  | Default model only: number of images to request.  |
+| `watermark`     | `bool` | `False`              | Default model only: add an AI Generated watermark. |
+| `extra_payload` | `dict` | `{}`                 | Model-specific fields passed through unchanged.   |
+
+Seedream defaults are sent only for the default model. Use
+`extra_payload` for fields belonging to another model.
+
+## Usage
+
+```python
+import os
+
+from pipecat_gmicloud_image import GmicloudImageGenService
+
+image = GmicloudImageGenService(
+    api_key=os.environ["GMI_CLOUD_API_KEY"],
+    aiohttp_session=session,
+    settings=GmicloudImageGenService.Settings(
+        model="seedream-5.0-pro",
+    ),
+)
+
+# Add image to your pipeline. A TextFrame prompt becomes an image frame.
+# Pipeline([image, transport.output()])
+```
+
+## Compatibility
+
+Tested live with Pipecat v1.17.0. Unit tests also pass with Pipecat
+v1.18.0. Check the source repository for the latest tested version and
+changelog.
 
 # OpenAI Image Generation
 Source: https://docs.pipecat.ai/api-reference/server/services/image-generation/openai.md
@@ -90279,6 +91893,152 @@ heygen = HeyGenVideoService(
 - **Audio sources**: The avatar speaks the bot's voice, whether it comes from a TTS service (`TTSAudioRawFrame`) or from a speech-to-speech service that streams its voice in real time, such as `OpenAILiveLLMService` (`SpeechOutputAudioRawFrame`).
 - **Interruption handling**: When a user starts speaking, the service interrupts the avatar's current speech, cancels ongoing audio tasks, and activates the avatar's listening animation.
 - **Metrics support**: The service supports TTFB metrics tracking using `TTSStartedFrame` and `BotStartedSpeakingFrame` signals.
+
+# Klyvo Avatar
+Source: https://docs.pipecat.ai/api-reference/server/services/video/klyvo.md
+
+KlyvoAvatarProcessor gives a Pipecat voice bot a Klyvo talking avatar, with lip sync, blinking and emotions.
+
+## Overview
+
+[Klyvo](https://klyvo-ai.com) gives your bot a talking avatar that follows the bot's
+voice, with lip sync, blinking and emotions. Use one of the ready-made avatars or create
+your own from a single photo. The bot keeps its own STT, LLM, TTS and transport.
+
+`KlyvoAvatarProcessor` answers the page's `klyvo-session` RTVI request with a Klyvo
+session, opened with your API key on your server, and ends the session when the
+pipeline ends. In the page, the `<klyvo-avatar>` element is connected to the
+`PipecatClient` with `KlyvoConnect.pipecat(client, "#avatar")`.
+
+Place it after the TTS service (or after a speech-to-speech service such as Gemini
+Live), right before `transport.output()`.
+
+<Warning>
+  The avatar is shown by the `<klyvo-avatar>` element in your page. A client without
+  it, such as Pipecat's prebuilt UI, plays the bot's voice but shows no avatar. See
+  [Browser](#browser).
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="Source Repository" icon="github" href="https://github.com/Klyvo-ai/pipecat-klyvo">
+    Source code, the one-file example bot and issues
+  </Card>
+  <Card title="PyPI Package" icon="cube" href="https://pypi.org/project/pipecat-klyvo/">
+    The `pipecat-klyvo` package on PyPI
+  </Card>
+  <Card title="Klyvo Dashboard" icon="key" href="https://app.klyvo-ai.com">
+    Create API keys and pick an avatar
+  </Card>
+  <Card title="Klyvo Docs" icon="book" href="https://app.klyvo-ai.com/#/docs">
+    Player events and other integrations
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-klyvo
+```
+
+## Prerequisites
+
+### Klyvo Account Setup
+
+In the [Klyvo dashboard](https://app.klyvo-ai.com) (free plan available):
+
+1. **API keys**: create an API key
+2. **Avatars**: copy the ID of a ready-made avatar (or create your own on a paid plan)
+
+RTVI must be enabled (Pipecat's default for `PipelineWorker`).
+
+### Required Environment Variables
+
+- `KLYVO_API_KEY`: your Klyvo API key (server only, never sent to the page)
+- `KLYVO_AVATAR_ID` (optional): the avatar ID, if you don't pass `avatar_id`
+
+## Configuration
+
+Constructor parameters for `KlyvoAvatarProcessor` (keyword arguments):
+
+<ParamField path="avatar_id" type="str" default="None">
+  One of your avatars or a ready-made one. Defaults to `KLYVO_AVATAR_ID`.
+</ParamField>
+
+<ParamField path="api_key" type="str" default="None">
+  Your Klyvo API key. Defaults to `KLYVO_API_KEY`.
+</ParamField>
+
+<ParamField path="max_duration_s" type="int" default="None">
+  The conversation ends after this many seconds (Klyvo's default: 3600).
+</ParamField>
+
+<ParamField path="max_idle_s" type="int" default="None">
+  The conversation ends after this much silence (Klyvo's default: 300).
+</ParamField>
+
+<ParamField path="mood" type="str" default="None">
+  `"receptive"`, `"neutral"` or `"irritated"`. Defaults to the avatar's mood.
+</ParamField>
+
+<ParamField path="max_sessions" type="int" default="3">
+  Most session requests sent to Klyvo for one connection, refusals included (1 to 10).
+</ParamField>
+
+## Usage
+
+### Pipeline
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat_klyvo import KlyvoAvatarProcessor
+
+avatar = KlyvoAvatarProcessor(avatar_id="AVATAR_ID")  # reads KLYVO_API_KEY
+
+pipeline = Pipeline([
+    transport.input(),
+    stt,
+    user_aggregator,
+    llm,
+    tts,
+    avatar,
+    transport.output(),
+    assistant_aggregator,
+])
+```
+
+If Klyvo refuses a session (for example, no minutes left on the free plan), the page
+gets an error response and the processor pushes a non-fatal `ErrorFrame`: the bot keeps
+talking without the avatar. The `on_session_created` and `on_session_error` event
+handlers report both cases.
+
+### Browser
+
+Load the Klyvo player, add the `<klyvo-avatar>` element and connect it to the
+`PipecatClient` before calling `connect()`:
+
+```html
+<script src="https://api.klyvo-ai.com/v1/player/klyvo-avatar.js"></script>
+<script src="https://api.klyvo-ai.com/v1/player/klyvo-connect.js"></script>
+
+<klyvo-avatar id="avatar" style="width: 360px; height: 360px"></klyvo-avatar>
+```
+
+```javascript
+const client = new PipecatClient({ transport, enableMic: true, callbacks: { /* play the bot's audio as usual */ } });
+KlyvoConnect.pipecat(client, "#avatar"); // asks the bot for the session when it is ready
+await client.connect(connectParams);
+```
+
+See the [one-file example](https://github.com/Klyvo-ai/pipecat-klyvo/blob/main/examples/bot.py)
+(bot and page) in the repository.
+
+## Compatibility
+
+Tested with Pipecat v1.18.0 (Python 3.12) on SmallWebRTC, with `@pipecat-ai/client-js`
+1.16.0. Check the [source repository](https://github.com/Klyvo-ai/pipecat-klyvo) for the
+latest compatibility notes.
 
 # MeshLite Avatar
 Source: https://docs.pipecat.ai/api-reference/server/services/video/meshlite.md
@@ -94597,6 +96357,118 @@ pipeline = Pipeline([
 Tested with Pipecat v0.0.99. Check the [source
 repository](https://github.com/usemoss/pipecat-moss) for the latest tested
 version and changelog.
+
+# Suprsonic Web Tools
+Source: https://docs.pipecat.ai/api-reference/server/services/knowledge-retrieval/suprsonic.md
+
+SuprsonicTools gives a voice agent's LLM live web answers, Google Maps places, page reading, company lookup and email checks as functions.
+
+## Overview
+
+`SuprsonicTools` exposes [Suprsonic](https://suprsonic.ai)'s web data to your
+agent's LLM as Pipecat direct functions. Pass `tools.functions` (or
+`tools.select(...)`) to your `LLMContext`, and the LLM can look things up
+mid-conversation:
+
+- `web_search`: a short written answer from the web, with its sources
+- `find_places`: Google Maps places with address, rating, phone and opening hours
+- `read_web_page`: the main text of a page, as Markdown
+- `lookup_company`: what a company does, its industry, size and headquarters, from its domain
+- `verify_email`: whether an email address exists and can receive mail
+
+Each tool answers with a short JSON object the LLM can speak from, or
+`{"error": ...}` when Suprsonic could not answer, so the agent can say so.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/founden-bot/pipecat-suprsonic"
+  >
+    Source code, example, and issues for the Suprsonic integration
+  </Card>
+  <Card
+    title="Demo"
+    icon="play"
+    href="https://github.com/founden-bot/pipecat-suprsonic/blob/main/demo/demo.mp4"
+  >
+    A recorded conversation with an agent running on Suprsonic
+  </Card>
+  <Card
+    title="Suprsonic API Docs"
+    icon="book"
+    href="https://suprsonic.ai/docs/api"
+  >
+    Suprsonic API reference
+  </Card>
+  <Card title="API Keys" icon="key" href="https://suprsonic.ai/get-api-key">
+    Create a Suprsonic API key with free credits
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-suprsonic
+```
+
+## Prerequisites
+
+1. **Suprsonic account**: Sign up at [Suprsonic](https://suprsonic.ai/get-api-key) (new accounts get free credits)
+2. **API key**: Create a key in the Suprsonic dashboard
+
+### Required Environment Variables
+
+- `SUPRSONIC_API_KEY`: Your Suprsonic API key (or pass `api_key`)
+
+## Configuration
+
+<ParamField path="aiohttp_session" type="aiohttp.ClientSession" required>
+  Shared aiohttp session for the HTTP requests.
+</ParamField>
+
+<ParamField path="api_key" type="str" default="None">
+  Suprsonic API key. Defaults to the `SUPRSONIC_API_KEY` environment variable.
+</ParamField>
+
+<ParamField path="country" type="str" default="us">
+  Two-letter country code for search results.
+</ParamField>
+
+<ParamField path="page_mode" type="str" default="standard">
+  How `read_web_page` reads a page: `fast` (plain HTTP), `standard` (renders
+  JavaScript) or `thorough` (anti-bot sites).
+</ParamField>
+
+<ParamField path="max_page_chars" type="int" default="4000">
+  Characters of a page's Markdown handed to the LLM.
+</ParamField>
+
+<ParamField path="timeout_secs" type="float" default="45.0">
+  Seconds to wait for one tool call.
+</ParamField>
+
+## Usage
+
+```python
+import aiohttp
+
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat_suprsonic import SuprsonicTools
+
+async with aiohttp.ClientSession() as session:
+    tools = SuprsonicTools(aiohttp_session=session)
+    context = LLMContext(tools=tools.select("web_search", "find_places"))
+```
+
+See the [source repository](https://github.com/founden-bot/pipecat-suprsonic) for a complete voice agent that uses every tool.
+
+## Compatibility
+
+Tested with Pipecat v1.18.0. Check the [source repository](https://github.com/founden-bot/pipecat-suprsonic) for the
+latest tested version and changelog.
 
 # WikiVectors Knowledge Retrieval
 Source: https://docs.pipecat.ai/api-reference/server/services/knowledge-retrieval/wikivectors.md
@@ -106839,7 +108711,7 @@ Grouped by what they are for; only the account group is ever required.
 - `DAILY_API_KEY`: Needed only when the runner provisions that client. `DAILY_API_URL` (Optional) overrides the API URL.
 - `SIP_TRANSPORT` (Optional): `udp`, `tcp`, or `tls`. Defaults to `udp` for an account from the environment and `tls` for a provisioned client or a body account; a `transport` in the body wins. Use `tls` whenever the registrar offers it. Over TLS the server's certificate is verified; for a server with a private or self-signed certificate, set `SIP_CA_FILE` to its CA certificate.
 - `SIP_AUTH_USER` (Optional): The digest username when it differs from `SIP_USER`; carrier credential lists are the usual case.
-- `SIP_REG_INTERVAL` (Optional): Seconds between registration refreshes; default 240, which fits common cloud NAT idle timeouts. Lower it for a NAT that drops idle connections sooner. `0` disables registration: trunk mode, for a carrier that authenticates each INVITE instead. A registered account sends every call through its registrar, so the far end sees the registrar's address; an unregistered one calls the host in the address dialled.
+- `SIP_REG_INTERVAL` (Optional): Seconds between registration refreshes; default 240, which fits common cloud NAT idle timeouts. Lower it for a NAT that drops idle connections sooner. `0` disables registration: trunk mode, for a carrier that authenticates each INVITE instead. A registered account sends every call through its registrar, so the far end sees the registrar's address; an unregistered one calls the host in the address dialed.
 
 **Media and NAT**
 
@@ -108946,6 +110818,150 @@ for the latest version.
   Results and limits are on the
   [model card](https://huggingface.co/charcot-ai/marimba) and in the
   [paper](https://arxiv.org/abs/2611.18330).
+
+# Euphon VAD-R
+Source: https://docs.pipecat.ai/api-reference/server/utilities/turn-detection/euphon-vad-r.md
+
+EuphonVADR: local VAD, end-of-turn, interruption, and backchannel detection from one small audio model, with no API key or transcript
+
+## Overview
+
+`EuphonVADR` runs [Euphon VAD-R](https://huggingface.co/tetiai/euphon-vad-r), a
+6.5M-parameter streaming model, on the CPU and provides the VAD analyzer and the
+user turn strategies of a pipeline. It decides when the user's turn starts and
+ends, ignores short listener responses ("yes", "mm-hm") while the bot speaks,
+and reports when a short reaction from the bot would fit.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/TetiAI/pipecat-euphon-vad-r"
+  >
+    Source code, example bot, and changelog
+  </Card>
+  <Card
+    title="Model Card"
+    icon="cube"
+    href="https://huggingface.co/tetiai/euphon-vad-r"
+  >
+    Weights (Apache-2.0), evaluation, and limitations
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-euphon-vad-r
+```
+
+## Prerequisites
+
+No account or API key. The model downloads from Hugging Face the first time.
+
+- **16 kHz input audio**, Pipecat's default `audio_in_sample_rate`. The bot's
+  audio can have any sample rate.
+- **Echo cancellation** on the user's side, which browsers and phones apply by
+  default.
+
+## Configuration
+
+```python
+from pipecat_euphon_vad_r import EuphonEventFrame, EuphonVADR
+```
+
+### EuphonVADR
+
+Create one per conversation. All the conversations of a process share one copy
+of the model.
+
+<ParamField path="model_path" type="str | Path | None" default="None">
+  Local ONNX file. `None` uses `tetiai/euphon-vad-r` from Hugging Face.
+</ParamField>
+
+<ParamField path="variant" type="str" default='"int8"'>
+  Model to download: `"int8"` or `"fp32"`.
+</ParamField>
+
+<ParamField path="options" type="dict[str, Any] | None" default="None">
+  Decision settings that replace the calibrated ones stored in the model, such
+  as `eot_min_silence_ms`, `eot_threshold`, and `reaction_rate` (`"off"`,
+  `"low"`, `"medium"`, or `"high"`). The [model
+  card](https://huggingface.co/tetiai/euphon-vad-r#responsiveness) lists
+  measured combinations.
+</ParamField>
+
+## Usage
+
+Use the three pieces together. `agent_audio()` goes right after
+`transport.output()`, so that the model hears the bot:
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+
+from pipecat_euphon_vad_r import EuphonVADR
+
+euphon = EuphonVADR()
+
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+    context,
+    user_params=LLMUserAggregatorParams(
+        vad_analyzer=euphon.vad_analyzer(),
+        user_turn_strategies=euphon.user_turn_strategies(),
+    ),
+)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        transport.output(),
+        euphon.agent_audio(),
+        assistant_aggregator,
+    ]
+)
+```
+
+## Frames
+
+Pushed downstream by the user aggregator:
+
+| Frame              | Fields                                              | Effect                                                                                                                                                                                                                                        |
+| ------------------ | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EuphonEventFrame` | `event: str`, `time: float`, `data: dict[str, Any]` | Reports an event of the model, such as `"end_of_turn"`, `"barge_in"`, `"user_backchannel"`, or `"backchannel"` (a short reaction from the bot fits here). The [model card](https://huggingface.co/tetiai/euphon-vad-r#events) lists them all. |
+
+## Methods
+
+| Method                                           | Description                                                                                                                                                                       |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vad_analyzer(params=None)`                      | Returns the VAD analyzer. It runs the model, so the other pieces need it.                                                                                                         |
+| `user_turn_strategies(wait_for_transcript=True)` | Returns the `UserTurnStrategies`. `wait_for_transcript` is the one of [`TurnAnalyzerUserTurnStopStrategy`](/api-reference/server/utilities/turn-management/user-turn-strategies). |
+| `agent_audio()`                                  | Returns the processor that passes the bot's audio to the model.                                                                                                                   |
+
+## Compatibility
+
+Tested with Pipecat v1.16.0 and v1.19.0 on Python 3.12. See the
+[changelog](https://github.com/TetiAI/pipecat-euphon-vad-r/blob/main/CHANGELOG.md)
+for the latest version.
+
+## Notes
+
+- **Without `agent_audio()`**: Any speech from the user interrupts the bot, and
+  a warning is logged.
+- **Interruptions**: On held-out real calls, 71% of real interruptions are
+  caught while the bot is speaking, and 12% of short responses stop it. Speech
+  that goes on after the bot stops always starts a turn.
+- **Reactions**: The package only reports the `backchannel` event. Playing a
+  sound is up to your bot.
 
 # DTMFAggregator
 Source: https://docs.pipecat.ai/api-reference/server/utilities/dtmf-aggregator.md
@@ -113196,7 +115212,7 @@ async def on_function_calls_started(service, function_calls):
 
 ### on_function_calls_cancelled
 
-Fired after one or more in-progress function calls are cancelled: by an interruption (for calls registered with `cancel_on_interruption=True`), a function call timeout, the model cancelling a `cancellable_by_llm=True` call, or `cancel_function_calls()`.
+Fired after one or more in-progress function calls are cancelled: by an interruption (for calls registered with `cancel_on_interruption=True`), a function call timeout, the model cancelling a `cancellable_by_llm=True` call, `cancel_function_calls()`, or a context edit (`LLMMessagesUpdateFrame` or `LLMMessagesTransformFrame`) that removes the tool message of the call.
 
 ```python
 @llm.event_handler("on_function_calls_cancelled")
@@ -114923,7 +116939,7 @@ Appends messages to the current conversation context without replacing existing 
 
 ### LLMMessagesUpdateFrame
 
-Replaces the current context messages entirely with a new set.
+Replaces the current context messages entirely with a new set. If the replacement removes the tool message of a function call still in progress, that call is cancelled (see [`LLMCancelFunctionCallsFrame`](#llmcancelfunctioncallsframe)). To keep a call running, keep its `tool_calls` message and its tool message in the new messages.
 
 <ParamField path="messages" type="list[LLMContextMessage]" required>
   List of message dictionaries to replace the current context.
@@ -114932,6 +116948,18 @@ Replaces the current context messages entirely with a new set.
 <ParamField path="run_llm" type="bool | None" default="None">
   Whether the LLM should process the updated context immediately. When `None`,
   the default behavior of the context aggregator applies.
+</ParamField>
+
+### LLMCancelFunctionCallsFrame
+
+Asks the LLM service to cancel the in-progress function calls it lists, the way `LLMService.cancel_function_call()` does. The context aggregators push it when a context edit removes a call in progress.
+
+<ParamField path="tool_call_ids" type="list[str]" required>
+  The `tool_call_id` of each function call to cancel.
+</ParamField>
+
+<ParamField path="reason" type="str" default="cancelled">
+  What asked for the cancellation, for the logs.
 </ParamField>
 
 ### LLMRunFrame
@@ -121761,7 +123789,7 @@ pcClient.on(RTVIEvent.BotReady, () => console.log("Bot ready via event"));
 </ParamField>
 
 <ParamField path="onError" type="message:RTVIMessage">
-  An error signalled by the bot, or raised locally: by the client when a message
+  An error signaled by the bot, or raised locally: by the client when a message
   is too large or fails to send, and by some transports when their connection
   fails (a Daily fatal error, a WebSocket error or close, a MoQ relay that can't
   be reached). The message parameter is of type
@@ -122033,6 +124061,13 @@ Callback receives a `TranscriptData` object:
   <ParamField path="segment_id" type="number">
     Identifies the segment this output belongs to, so word-level updates can be
     matched to the sentence they refine.
+  </ParamField>
+  <ParamField path="speaker" type="TranscriptionSpeaker" optional>
+    Which of the bot's voices says the text, when the bot speaks with several
+    voices, such as two podcast hosts (RTVI 2.5.0+). It has the same fields as
+    the `speaker` of a transcription: `label` is the voice's name, and `number`
+    is its place among the bot's voices, starting at 1. Requires
+    `@pipecat-ai/client-js` 1.20.0 or later.
   </ParamField>
   <ParamField path="spoken" type="boolean" deprecated>
     _RTVI protocol 1.4.x only. Use `will_be_spoken` instead._
@@ -122587,6 +124622,12 @@ await pcClient.connect(); // re-uses url returned from previous startBotAndConne
 
 The media the transport can carry in the current environment, known before connecting. Transports override this getter; the default returns `{}`, which rules nothing out. `PipecatClient` combines it with the bot's capabilities in [`mediaSupport`](/api-reference/client/js/client-methods#mediasupport).
 
+## About Client
+
+`get aboutClient(): AboutClientData | undefined`
+
+Information about the client library, the same data the client sends in `client-ready`. `PipecatClient` sets it just before it calls the transport's `_connect()`, so it's available there and for the rest of the session. Transports can report parts of it to their own service, for example in call logs. It's `undefined` until the first connect.
+
 ## Transport States
 
 `TransportState`
@@ -122719,6 +124760,8 @@ If set to `true`, the transport will buffer local audio until the bot is ready. 
 <ParamField path="DailyFactoryOptions">
 
 The `DailyTransportConstructorOptions` extends the `DailyFactoryOptions` type that is accepted by the underlying Daily instance. These options are passed directly through to the Daily constructor. See the [Daily API Reference](https://docs.daily.co/reference/daily-js/daily-call-client/properties) for a complete list of options. `dailyConfig.useDevicePreferenceCookies` defaults to `true` unless you set it.
+
+The transport adds `pipecat_library` and `pipecat_library_version` entries to Daily's `aboutClient` when joining, merged with any `aboutClient` you pass here or in `connect()`. Because Daily allows 10 entries, your `aboutClient` can have at most 8. Keys must be 1-64 characters from `a-z`, `0-9`, `_`, and `-`, and values must be strings of up to 256 characters. Otherwise the constructor or `connect()` throws an error.
 
 <Note>
   While you can provide the room url and optional token as part of your
@@ -124464,18 +126507,23 @@ function Messages() {
   reported to `onMessageCreated`.
 </ParamField>
 <ParamField path="splitBySpeaker" type="boolean" default="false">
-  When the bot's STT service tells speakers apart with diarization, give each
-  speaker's run of the user's speech its own message in `messages`, with the
-  run's `speaker` on `ConversationMessage.speaker`. Every message but a turn's
-  last is final, and an interim part with no speaker yet stays in the message
-  before it. `onMessageCreated` and `onMessageUpdated` still report the user's
-  whole turn as one message.
+  Give each speaker's run of a turn its own message in `messages`, with the
+  run's `speaker` on `ConversationMessage.speaker`. For the user's speech this
+  applies when the bot's STT service tells speakers apart with diarization; for
+  the bot's, when it speaks with several voices (RTVI 2.5.0+). Every user
+  message but a turn's last is final, and an interim part with no speaker yet
+  stays in the message before it. The bot's messages are final when its turn is.
+  A bot part with no speaker, such as a performed `[laughter]`, stays with the
+  voice before it. `onMessageCreated` and `onMessageUpdated` still report each
+  whole turn as one message. Splitting the bot's voices requires
+  `@pipecat-ai/client-react` 1.13.0 and `@pipecat-ai/client-js` 1.20.0 or later;
+  with older versions, a bot turn stays one message.
 </ParamField>
 
 **Returns**
 
 <ParamField path="messages" type="ConversationMessage[]">
-The current list of conversation messages, ordered for display. Assistant messages have their text parts split into `{ spoken, unspoken }` based on real-time speech progress. Each part of a user message carries the `speaker` (`TranscriptionSpeaker`) and `perception` (`UserPerceptionSignal[]`) from `user-input` when the bot sends them.
+The current list of conversation messages, ordered for display. Assistant messages have their text parts split into `{ spoken, unspoken }` based on real-time speech progress. Each part of a user message carries the `speaker` (`TranscriptionSpeaker`) and `perception` (`UserPerceptionSignal[]`) from `user-input` when the bot sends them. Each part of an assistant message carries the `speaker` from `bot-output` when the bot speaks with several voices. A backchannel message carries its `speaker` when the bot names one. The bot's speakers require `@pipecat-ai/client-react` 1.13.0 and `@pipecat-ai/client-js` 1.20.0 or later.
 </ParamField>
 <ParamField path="injectMessage" type="(message: { role: 'user' | 'assistant' | 'system'; parts: ConversationMessagePart[] }) => void">
 Programmatically inject a message into the conversation (e.g. a system prompt or user-typed input).
