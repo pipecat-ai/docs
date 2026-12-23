@@ -1,0 +1,147 @@
+---
+title: "Inworld Speech-to-Text"
+sidebarTitle: "Inworld"
+description: "STT with InworldSTTService over Inworld's real-time WebSocket API: recognition prompts, turn-detection tuning, and speaker diarization."
+---
+
+## Overview
+
+`InworldSTTService` streams audio to Inworld's real-time speech-to-text WebSocket API and pushes interim and final transcripts. Inworld detects the end of each turn itself and sends a final transcript for it. When the VAD reports that the user stopped speaking while a turn is still open, the service asks Inworld to end the turn at once, so the final transcript arrives without waiting for Inworld's own endpointing.
+
+<CardGroup cols={2}>
+  <Card
+    title="Inworld STT API Reference"
+    icon="code"
+    href="https://reference-server.pipecat.ai/en/latest/api/pipecat.services.inworld.stt.html"
+  >
+    Pipecat's API methods for Inworld STT integration
+  </Card>
+  <Card
+    title="Example Implementation"
+    icon="play"
+    href="https://github.com/pipecat-ai/pipecat/blob/main/examples/voice/voice-inworld.py"
+  >
+    Complete voice bot with Inworld STT and TTS
+  </Card>
+  <Card
+    title="Transcription Example"
+    icon="microphone"
+    href="https://github.com/pipecat-ai/pipecat/blob/main/examples/transcription/transcription-inworld.py"
+  >
+    Transcribe speech with Inworld STT
+  </Card>
+</CardGroup>
+
+## Installation
+
+```bash
+uv add "pipecat-ai[inworld]"
+```
+
+## Prerequisites
+
+### Required Environment Variables
+
+- `INWORLD_API_KEY`: Your Inworld API key, the Base64 credential from the Inworld Portal
+
+## Configuration
+
+### InworldSTTService
+
+<ParamField path="api_key" type="str" required>
+  Inworld API key, the Base64 credential from the Inworld Portal.
+</ParamField>
+
+<ParamField
+  path="url"
+  type="str"
+  default="wss://api.inworld.ai/stt/v1/transcribe:streamBidirectional"
+>
+  URL of the Inworld STT WebSocket API.
+</ParamField>
+
+<ParamField path="sample_rate" type="int" default="None">
+  Audio sample rate in Hz. When `None`, uses the pipeline's configured sample
+  rate.
+</ParamField>
+
+<ParamField path="settings" type="InworldSTTService.Settings" default="None">
+  Runtime-configurable settings for the STT service. See [Settings](#settings)
+  below.
+</ParamField>
+
+<ParamField
+  path="ttfs_p99_latency"
+  type="float | None"
+  default="INWORLD_TTFS_P99"
+>
+  P99 latency from speech end to final transcript in seconds. Override for your
+  deployment. See [stt-benchmark](https://github.com/pipecat-ai/stt-benchmark).
+</ParamField>
+
+### Settings
+
+Runtime-configurable settings passed via the `settings` constructor argument using `InworldSTTService.Settings(...)`. These can be updated mid-conversation with `STTUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
+
+A field left as `None` uses Inworld's default. Keys in `extra` (such as `voiceProfileConfig` or `user`) are added to the session's `transcribeConfig` as given.
+
+| Parameter                                | Type              | Default                     | Description                                                                                                                                                                                                                                                            |
+| ---------------------------------------- | ----------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                                  | `str`             | `"inworld/inworld-stt-1.5"` | Model to use for transcription. _(Inherited from base STT settings.)_                                                                                                                                                                                                  |
+| `language`                               | `Language \| str` | `Language.EN`               | Language hint. Inworld still detects the spoken language and follows it if the speaker switches; `None` leaves detection unconstrained. _(Inherited from base STT settings.)_                                                                                          |
+| `prompts`                                | `list[str]`       | `None`                      | Words and phrases to bias recognition towards, up to 100. Letters, digits, spaces and `. , ' ( ) : ! ? ; -` only; any other character makes Inworld reject the session.                                                                                                |
+| `end_of_turn_confidence_threshold`       | `float`           | `None`                      | Confidence, 0.0-1.0, the server needs to end a turn. Higher values split turns less often but end them later. Inworld's default is 0.4.                                                                                                                                |
+| `vad_threshold`                          | `float`           | `None`                      | Speech probability, 0.0-1.0, the server's voice activity detection needs. Inworld's default is 0.05.                                                                                                                                                                   |
+| `min_end_of_turn_silence_when_confident` | `int`             | `None`                      | Milliseconds of silence, 20-5000, that end a turn once the server is confident it is over.                                                                                                                                                                             |
+| `max_turn_silence`                       | `int`             | `None`                      | Milliseconds of silence, 20-5000, that end a turn even when the server is not confident. Inworld's default is 768.                                                                                                                                                     |
+| `diarize`                                | `bool`            | `None`                      | Label each word with a speaker (experimental). Each contiguous speaker run of a final transcript is pushed as its own frame, with the speaker in `speaker.label`. Interim transcripts have no `speaker`.                                                               |
+| `speaker_format`                         | `str \| None`     | `None`                      | Format string for diarized speaker runs. Use `{speaker}` for the speaker label, `{speaker_number}` for the speaker's order of first appearance (`1`, `2`, ...), and `{text}` for the transcript text, e.g. `"{speaker}: {text}"`. If `None`, the text is not modified. |
+
+## Usage
+
+### Basic Setup
+
+```python
+import os
+
+from pipecat.services.inworld.stt import InworldSTTService
+
+stt = InworldSTTService(
+    api_key=os.getenv("INWORLD_API_KEY"),
+)
+```
+
+### With Recognition Prompts and Diarization
+
+```python
+from pipecat.services.inworld.stt import InworldSTTService
+
+stt = InworldSTTService(
+    api_key=os.getenv("INWORLD_API_KEY"),
+    settings=InworldSTTService.Settings(
+        prompts=["Pipecat", "Inworld"],
+        diarize=True,
+        speaker_format="{speaker}: {text}",
+    ),
+)
+```
+
+## Notes
+
+- **Settings changes reconnect**: Changing any setting other than `speaker_format` at runtime reconnects with the new configuration once the user stops speaking. Changing `speaker_format` applies immediately.
+
+## Event Handlers
+
+Inworld STT supports the standard [service connection events](/api-reference/server/events/service-events):
+
+| Event                 | Description                         |
+| --------------------- | ----------------------------------- |
+| `on_connected`        | Connected to Inworld WebSocket      |
+| `on_disconnected`     | Disconnected from Inworld WebSocket |
+| `on_connection_error` | Connecting to Inworld failed        |
+
+```python
+@stt.event_handler("on_connected")
+async def on_connected(service):
+    print("Connected to Inworld")
+```
