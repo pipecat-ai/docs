@@ -29,9 +29,9 @@ npx mint broken-links --check-anchors --check-redirects
 node scripts/docs-meta-lint.mjs
 
 # Verify every `from pipecat... import ...` in a code sample resolves against
-# the framework source. This is a CI check: CI clones pipecat itself, so the
-# result is reproducible. Running it locally is optional and only meaningful
-# when ../pipecat is on the revision the docs describe — against a stale or
+# the framework source. This is a CI check: CI clones pipecat itself (the latest
+# release, or main for next/pipecat). Running it locally is optional and only
+# meaningful when ../pipecat is on the revision the docs describe — against a stale or
 # feature-branch checkout it can pass an import CI will reject, or reject one
 # CI accepts. --fix rewrites unambiguous renames.
 node scripts/check-imports.mjs [--pipecat PATH]
@@ -51,6 +51,14 @@ node scripts/gen-llms-txt.mjs
 # Format the whole site with Prettier
 npm run format
 ```
+
+## Branches
+
+`main` holds docs for what has shipped. Docs for unreleased software go in a
+holding branch: `next/pipecat`, `next/cloud`, or `next/client-web` (web client
+SDK and transports). Before starting a change, decide which one it describes,
+branch from it, and use it as the PR base. See
+`.github/DEPLOYMENT.md`.
 
 ## Project structure
 
