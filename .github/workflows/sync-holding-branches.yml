@@ -1,0 +1,73 @@
+name: Sync holding branches
+
+# Keeps next/* up to date with main, so releasing one is a clean merge.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        train: [pipecat, cloud, client-web]
+    concurrency:
+      group: sync-next-${{ matrix.train }}
+      cancel-in-progress: false
+    env:
+      HAS_APP: ${{ secrets.DOCS_BOT_PRIVATE_KEY != '' }}
+      TARGET: next/${{ matrix.train }}
+    steps:
+      # With the app's token the push also redeploys the branch preview, and
+      # it can bypass a ruleset on next/*. GITHUB_TOKEN does neither.
+      - name: Generate app token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.DOCS_BOT_APP_ID }}
+          private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
+
+      - name: Checkout holding branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Merge main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Read the script from main: the holding branch may not have it yet.
+          git show origin/main:scripts/merge-branch.sh > "$RUNNER_TEMP/merge-branch.sh"
+
+          # Retry in case a PR merges into the branch while this runs.
+          for attempt in 1 2 3; do
+            git fetch --quiet origin main "$TARGET"
+            git reset --quiet --hard "origin/$TARGET"
+            if ! bash "$RUNNER_TEMP/merge-branch.sh" origin/main; then
+              {
+                echo "### ⚠️ \`$TARGET\` needs a manual merge"
+                echo '```'
+                echo "git fetch origin && git checkout $TARGET && git pull"
+                echo "git merge origin/main   # resolve, then: node scripts/gen-llms-txt.mjs"
+                echo "git commit && git push"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            git push origin "HEAD:$TARGET" && exit 0
+          done
+          exit 1

@@ -46,12 +46,28 @@ This project follows the [Contributor Covenant v2.1](https://www.contributor-cov
 - **Mintlify dev isn't running** — Run `npx mint update` to get the latest version.
 - **Page loads as a 404** — Make sure you are running in a folder with `docs.json`.
 
+## Which Branch?
+
+The live site only changes when maintainers release it, and docs for unreleased
+software are held until that software ships. Base your work on the branch that
+matches what it describes:
+
+| Your change describes                                             | Base branch       |
+| ----------------------------------------------------------------- | ----------------- |
+| Something that works today: fixes, guides, community integrations | `main`            |
+| Unreleased Pipecat behavior                                       | `next/pipecat`    |
+| Unreleased Pipecat Cloud behavior                                 | `next/cloud`      |
+| Unreleased web client SDK or transport behavior                   | `next/client-web` |
+
+A community integration that needs an unreleased Pipecat feature belongs in
+`next/pipecat`. If you're not sure, use `main` and say so in your PR.
+
 ## Making a Contribution
 
-1. **Create a branch** for your changes:
+1. **Create a branch** for your changes, from the base branch above:
 
    ```bash
-   git checkout -b your-branch-name
+   git checkout -b your-branch-name origin/main
    ```
 
 2. **Make your edits.** See the [Content Guidelines](#content-guidelines) below.
@@ -59,7 +75,7 @@ This project follows the [Contributor Covenant v2.1](https://www.contributor-cov
 3. **Check for broken links:**
 
    ```bash
-   npx mint broken-links
+   npx mint broken-links --check-anchors --check-redirects
    ```
 
 4. **Commit your changes** with a meaningful message. A pre-commit hook formats
@@ -69,7 +85,8 @@ This project follows the [Contributor Covenant v2.1](https://www.contributor-cov
    git commit -m "Description of your changes"
    ```
 
-5. **Push your branch** and open a Pull Request against `main`:
+5. **Push your branch** and open a Pull Request against your base branch
+   (GitHub selects `main` by default):
 
    ```bash
    git push origin your-branch-name
@@ -156,10 +173,16 @@ npm run format
 
 ## Continuous Integration
 
-A GitHub Actions workflow runs `mint broken-links` on every PR and push to `main`. If broken links are detected, the workflow will fail and post a comment on your PR. You can run the same check locally:
+GitHub Actions checks every PR into `main` or `next/*`. Code samples and the API
+reference are compared with the latest Pipecat release, or with Pipecat's `main`
+branch for PRs into `next/pipecat`. So a PR into `main` that uses an unreleased
+class or parameter fails.
+
+Broken links also fail the build, with a comment on your PR. You can run the same
+check locally:
 
 ```bash
-npx mint broken-links
+npx mint broken-links --check-anchors --check-redirects
 ```
 
 ## Getting Help
