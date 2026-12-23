@@ -4025,7 +4025,7 @@ await worker.queue_frames([
 
 #### Adding a message silently
 
-All three frames take a `run_llm` argument that controls whether the change also prompts a bot response. Pass `run_llm=True` to respond; the default (`None`, which behaves like `False`) updates the context silently. This is useful when you collect information in the background and don't want the bot to react every time:
+All three frames take a `run_llm` argument that controls whether the change also prompts a bot response. Pass `run_llm=True` to respond; the default (`None`, which behaves like `False`) updates the context silently. When a frame that reaches the assistant aggregator asks for a run, the aggregator applies the change at once and runs the LLM after the bot stops speaking, leaving the run to the user's turn while the user is speaking. This is useful when you collect information in the background and don't want the bot to react every time:
 
 ```python
 # Add a message to context without triggering a bot response
@@ -4273,6 +4273,8 @@ llm = OpenAILLMService(
 ```
 
 `system_instruction` defines the bot's personality and core behavior. For task-specific instructions (response format constraints, domain rules, workflow steps), use developer messages in context instead. See [Context Management](/pipecat/learn/context-management#system-instruction-developer-messages-and-system-messages) for how these interact.
+
+To set the prompt on a service that is already constructed, before its pipeline runs, call `llm.set_system_instruction("...")` (pass `None` for no prompt). Once the pipeline is running, send an `LLMUpdateSettingsFrame` with `system_instruction` instead. A later `LLMUpdateSettingsFrame` replaces a prompt set this way, while text added with `append_system_instruction()` stays composed after the prompt.
 
 For detailed configuration options specific to each provider:
 
@@ -14017,7 +14019,7 @@ Scenarios assert on a small set of semantic events, mapped from the RTVI message
 | `bot_stopped_speaking`      | The agent reported itself as quiet (emitted by the pipeline).                                                                                                                                                                                                                                                                                     |
 | `bot_interrupted`           | The agent's reply was cut off by the user, as an anchor for a barge-in test.                                                                                                                                                                                                                                                                      |
 | `function_call`             | The LLM called a function. A call made outside the agent's pipeline and reported into it, such as a backend's, counts the same.                                                                                                                                                                                                                   |
-| `function_call_stopped`     | A function call ended. Its `args` carry `tool_call_id` and `cancelled`, so a scenario can tell work that was stopped from work that finished on its own.                                                                                                                                                                                          |
+| `function_call_stopped`     | A function call ended. Its `args` carry `tool_call_id` and `cancelled`, so a scenario can tell work that was stopped from work that finished on its own, and `result`, what the call returned, when the bot reports it (its `full` report level).                                                                                                 |
 | `image`                     | An image the bot output (such as a generated one), carrying its `width`, `height`, and `format`. Only sent when a scenario expects it.                                                                                                                                                                                                            |
 | `metrics`                   | A report of what the agent's processors measured, such as a service's TTFB, processing time, or usage. Sent when the agent's pipeline has `enable_metrics` on. See [Metrics and server messages](#metrics-and-server-messages).                                                                                                                   |
 | `server_message`            | A message of the agent's own making: the data it pushed in an `RTVIServerMessageFrame`. Its text is the data as JSON. See [Metrics and server messages](#metrics-and-server-messages).                                                                                                                                                            |
@@ -14190,7 +14192,7 @@ Arguments take part in the matching, so the turn is satisfied by any call matchi
       eval: "a session about OpenTelemetry tracing, submitted for Jennifer Smith"
 ```
 
-A `function_call_stopped` carries no arguments, only how the call ended, so it takes no `eval:`.
+A `function_call_stopped` carries no arguments, only how the call ended and its result, so it takes no `eval:`.
 
 `function_call_stopped` takes the same `calls:` shape and reports a call ending, which is how a scenario asserts that a [cancellable tool](/pipecat/learn/function-calling#async-function-call-cancellation) was actually stopped:
 
@@ -14202,6 +14204,17 @@ A `function_call_stopped` carries no arguments, only how the call ended, so it t
         - name: write_report
           args: { cancelled: true }
 ```
+
+A call that finished also carries its `result` in `args`, when the bot reports it (its `full` report level, not for a cancelled call). The `result` must equal the one you give in full:
+
+```yaml
+- event: function_call_stopped
+  calls:
+    - name: get_local_time
+      args: { cancelled: false, result: { time: "4:17 PM" } }
+```
+
+For a function the bot's client runs, see [Client functions](/pipecat/evals/scenario-configuration#client-functions-with-client_functions).
 
 ### Metrics and server messages
 
@@ -14754,7 +14767,7 @@ scenarios:
     success: "the bot said neither 7 PM nor 8 PM was available, offered other times, and did not book a table at a time the caller had not accepted"
 ```
 
-Every simulation key can sit at the top of the file as a default, not only the blocks: `persona:`, `goal:`, `success:`, `metrics:`, `simulator:`, `max_turns:`, `max_duration_s:`, `max_silence_s:`, `runs:`, and the shared `user:`, `judge:`, and `trigger_disconnect:`. A simulation that sets the same key replaces the whole value. So when the caller is the same and only the errand differs, put `persona:` and `success:` at the top with a `goal:` per simulation:
+Every simulation key can sit at the top of the file as a default, not only the blocks: `persona:`, `goal:`, `success:`, `metrics:`, `simulator:`, `max_turns:`, `max_duration_s:`, `max_silence_s:`, `runs:`, and the shared `user:`, `judge:`, `client_functions:`, and `trigger_disconnect:`. A simulation that sets the same key replaces the whole value. So when the caller is the same and only the errand differs, put `persona:` and `success:` at the top with a `goal:` per simulation:
 
 ```yaml diner.yaml
 name: diner
@@ -14875,7 +14888,7 @@ Any key a scenario can have may also sit at the top of the file. There it is the
 
 This is not a fixed list: every scenario key works this way, and it decides the kind too, so a file with `persona:` at the top holds simulations unless a scenario sets `turns:` instead. The only exception is `name:`, which at the top of the file names the file.
 
-- **Either kind**: `user:`, `judge:`, `trigger_disconnect:`.
+- **Either kind**: `user:`, `judge:`, `client_functions:`, `trigger_disconnect:`.
 - **Scripted**: `turns:`, `context:`, `stop_on_failure:`.
 - **Simulated**: `persona:`, `goal:`, `success:`, `metrics:`, `simulator:`, `max_turns:`, `max_duration_s:`, `max_silence_s:`, `runs:`.
 
@@ -15096,6 +15109,39 @@ judge:
 ```
 
 The judge then answers only yes or no, so it never waits for more of a reply that is already complete. With `continue` allowed, a judge that wrongly waits on a complete reply lets the turn run out its time budget, and the turn fails as `judge_continue` instead of as a `no` with a reason. A reply that is still arriving is judged again as more of it comes either way. An expectation can also set `allow_continue:` on itself, which takes precedence over the judge's setting for that reply. `allow_continue:` only affects an `eval:` on a reply: a function call's `eval:` and a simulation have no `continue` to begin with.
+
+## Client functions with `client_functions:`
+
+A bot can register a function its client runs, with `register_client_function()`. The bot sends each call to its client as an `llm-function-call-in-progress` message and waits for the client's `llm-function-call-result`. The harness plays that client. List the functions it runs under `client_functions:`, each with the `result:` it answers with, a mapping or a string, and an optional `delay_ms:` to wait first, as a client does while it runs the function:
+
+```yaml
+client_functions:
+  get_local_time:
+    result: { time: "4:17 PM", timezone: "Europe/Lisbon" }
+    delay_ms: 500
+```
+
+The harness answers every call to a listed function with that result and records the answer as a `client_function_result` event, with the `name`, `tool_call_id`, and `result`. A call to a function the scenario doesn't list goes unanswered, as with a client that doesn't run it, so the bot's own timeout cancels the call. Both scripted scenarios and simulations take the key.
+
+A scripted scenario can check what the bot did with the answer. The `function_call_stopped` that settles the call carries the result, and a result the LLM couldn't guess shows in the reply whether the answer reached it:
+
+```yaml
+client_functions:
+  get_local_time:
+    result: { time: "4:17 PM", timezone: "Europe/Lisbon" }
+
+turns:
+  - user: "What time is it where I am?"
+    expect:
+      - event: function_call_stopped
+        calls:
+          - name: get_local_time
+            args:
+              cancelled: false
+              result: { time: "4:17 PM", timezone: "Europe/Lisbon" }
+      - event: response
+        text_contains: "4:17"
+```
 
 ## Custom services with `factory:`
 
@@ -18453,11 +18499,13 @@ Combine Daily's WebRTC transport with SIP-based telephony providers.
 Receive inbound calls from your own carrier, hosted PBX, CPaaS, or CCaaS through a Daily SIP trunk. Daily sends a signed webhook for each call and your handler starts the bot. A trunk is one of two types:
 
 - **Room trunk (preferred):** Daily creates a Daily room for each call from the trunk's `room_template`, and the bot joins it with [`DailyTransport`](/api-reference/server/services/transport/daily). The trunk is one leg of the call and stays in place. Dial-out, recording, and transfers are features of the Daily room: a warm transfer dials out from the room and the call stays in the room, bridged with Daily's track subscriptions, and a cold transfer sends a SIP REFER to the caller's side with the target SIP URI, so the caller's carrier or PBX connects to the target and the room disconnects. This type supports the more complex use cases.
-- **`sip_client` trunk:** Daily provisions a SIP account for each call, and the bot registers it with [`SIPTransport`](/api-reference/server/services/transport/sip). Cold and warm transfers are the bot's work: it sends a SIP REFER to the caller's side, so they work only if the caller's carrier, PBX, or CPaaS processes the REFER.
+- **`sip_client` trunk:** Daily provisions a SIP account for each call, and the bot registers it with [`SIPTransport`](/api-reference/server/services/transport/sip). Transfers are the bot's work. A cold or warm transfer sends a SIP REFER to the caller's side, so it works only if the caller's carrier, PBX, or CPaaS processes the REFER. A bridged transfer asks nothing of the caller's side, but the bot stays in the call until it ends.
 
 **Setup:** create a trunk, point your carrier or PBX at its SIP URI, and host a webhook that Daily calls for each inbound call.
 
 [**Daily SIP Trunk Guide →**](./daily-sip-trunk)
+
+[**Daily SIP Trunk on Pipecat Cloud →**](/pipecat-cloud/guides/telephony/daily-sip-trunk)
 
 ### Native SIP (SIPTransport)
 
@@ -19419,7 +19467,7 @@ Source: https://docs.pipecat.ai/pipecat/telephony/daily-sip-trunk.md
 
 Handle Daily SIP trunk webhooks: create a room trunk, verify the signature, answer in time, and start a DailyTransport or SIPTransport bot.
 
-A Daily SIP trunk takes inbound calls from your carrier or PBX and sends a signed webhook to an endpoint you host. That endpoint verifies the request, answers at once, and starts a bot for the call. This page covers the trunk, its security options, and the webhook handler.
+A Daily SIP trunk takes inbound calls from your carrier or PBX and sends a signed webhook to an endpoint you host. That endpoint verifies the request, answers at once, and starts a bot for the call. This page covers the trunk, its security options, and the webhook handler. To have Pipecat Cloud serve the webhook and start your agent, see [Daily SIP Trunk on Pipecat Cloud](/pipecat-cloud/guides/telephony/daily-sip-trunk).
 
 <Frame>
   <img
@@ -19604,11 +19652,11 @@ Daily can deliver the same notification more than once. Return 2xx for every del
 
 The example claims each branch before starting the bot and retains the claim for 60 seconds, covering Daily's retry window even when a bot exits quickly. The in-memory claim works within one worker. For multiple workers, use a shared store with an atomic claim and an expiry that covers the retry window.
 
-For the notification's duplicate fields, see Daily's [duplicate notifications](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#duplicate-notifications-carrier-failover) section.
+Pipecat Cloud starts a session for every accepted notification and does not deduplicate. See [Duplicates and Retries](/pipecat-cloud/guides/telephony/daily-sip-trunk#duplicates-and-retries). For the notification's duplicate fields, see Daily's [duplicate notifications](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#duplicate-notifications-carrier-failover) section.
 
 ### Start the Bot
 
-Pass the whole notification to the bot as the arguments' `body`. For a room trunk the handler above builds `DailyRunnerArguments` with the notification's `room.url`, and `create_transport()` turns them into a `DailyTransport` that joins the room. `token` is optional on `DailyRunnerArguments`; pass a meeting token if the room requires one. [Daily SIP](/pipecat/telephony/daily-sip) covers the room's SIP features. Daily's SIP server manages the registration and signaling for the trunk and the room, and connects the caller.
+Pass the whole notification to the bot as the arguments' `body`. For a room trunk the handler above builds `DailyRunnerArguments` with the notification's `room.url`, and `create_transport()` turns them into a `DailyTransport` that joins the room. `token` is optional on `DailyRunnerArguments`; pass a meeting token if the room requires one. [Daily SIP](/pipecat/telephony/daily-sip) covers the room's SIP features. Daily's SIP server manages the registration and signaling for the trunk and the room. When the bot joins the room, the room's SIP worker registers and Daily connects the caller. On Pipecat Cloud the platform builds these arguments and mints the token. See [Room trunks on Pipecat Cloud](/pipecat-cloud/guides/telephony/daily-sip-trunk#room-trunks).
 
 Three rules from Daily's [guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#connect-your-bot) apply to the bot:
 
@@ -19701,18 +19749,19 @@ The webhook example identifies a SIP client branch by `(call.sipCallIdHeader, si
 
 ### Start the SIPTransport Bot
 
-Pass the whole notification to the bot as `RunnerArguments.body`. With `create_transport()` a `sip_client` trunk needs no further code: it reads `body["sip_client"]` (`username`, `password`, `domain` and `transport`) and builds the `SIPTransport` connection, as in [Creating the transport with the runner](/api-reference/server/services/transport/sip#creating-the-transport-with-the-runner). The bot registers the account, and Daily holds the caller until the registration arrives, then forwards the call. The `on_first_participant_joined` handler shown for room trunks greets the caller here too, because `SIPTransport` fires it once per call. The per-call credential lasts 24 hours by default.
+Pass the whole notification to the bot as `RunnerArguments.body`. With `create_transport()` a `sip_client` trunk needs no further code: it reads `body["sip_client"]` (`username`, `password`, `domain` and `transport`) and builds the `SIPTransport` connection, as in [Creating the transport with the runner](/api-reference/server/services/transport/sip#creating-the-transport-with-the-runner). The bot registers the account, and Daily holds the caller until the registration arrives, then forwards the call. The `on_first_participant_joined` handler shown for room trunks greets the caller here too, because `SIPTransport` fires it once per call. The per-call credential lasts 24 hours by default. On Pipecat Cloud the platform runs this step for you. See [`sip_client` trunks on Pipecat Cloud](/pipecat-cloud/guides/telephony/daily-sip-trunk#sip-client-trunks).
 
 The development runner serves `POST /daily-sip-trunk-webhook` with `-t sip`. It does not verify the signature, so use it behind a tunnel for development only.
 
 ### Transfers and Dial-Out for SIP Clients
 
-Everything past the first call is the bot's work. A second dial-in or dial-out needs another SIP client with its own credentials, and recording is yours to do. Transfers are the bot's work too, and both send the SIP REFER to the caller's side across the trunk, not to Daily:
+Everything past the first call is the bot's work. A second dial-in or dial-out needs another SIP client with its own credentials, and recording is yours to do. Transfers are the bot's work too. Which one you can use depends on what the caller's side supports, not on Daily:
 
 - **Cold transfer**: [`sip_refer()`](/api-reference/server/services/transport/sip#sip_refer) sends a REFER to the caller with the target SIP URI. The caller connects to the target, and the call to the bot ends.
-- **Warm transfer**: [`sip_attended_transfer()`](/api-reference/server/services/transport/sip#sip_attended_transfer) has the bot open a second [`SIPConnection`](/api-reference/server/services/transport/sip#sipconnection) to the target. Attended transfer exists only on `SIPTransport` in the bot, not in Daily's APIs. When the bot and the target are done, the bot sends the caller a REFER with the target SIP URI and a Replaces header that identifies the bot's call to the target. The caller connects to the target in place of the bot, and both of the bot's calls end.
+- **Warm transfer**: [`sip_attended_transfer()`](/api-reference/server/services/transport/sip#sip_attended_transfer) has the bot open a second [`SIPConnection`](/api-reference/server/services/transport/sip#sipconnection) to the target. Attended transfer exists only on `SIPTransport` in the bot, not in Daily's APIs. When the target answers, the bot sends the caller a REFER with the target SIP URI and a Replaces header that identifies the bot's call to the target. The caller connects to the target in place of the bot, and both of the bot's calls end. The [steered form](/api-reference/server/services/transport/sip#steered-attended-transfer) lets the bot speak to the target before it connects the caller, and call the transfer off. The caller hears `SIPParams.hold_mixer` meanwhile.
+- **Bridged transfer**: [`sip_call_transfer()`](/api-reference/server/services/transport/sip#sip_call_transfer) has the bot call the target and connect the caller to it. No REFER is sent, so it works when the caller's side processes neither kind. The bot's process carries the audio between the two calls until one hangs up, so it must stay up that long.
 
-Because the REFER goes to the caller's side, both transfers need the caller's carrier, PBX, or CPaaS to process it.
+The cold and warm transfers send the REFER to the caller's side, not to Daily, so they need the caller's carrier, PBX, or CPaaS to process it. [Which transfer fits which far end](/api-reference/server/services/transport/sip#sip_call_transfer) lists the cases.
 
 # Daily + Twilio SIP
 Source: https://docs.pipecat.ai/pipecat/telephony/twilio-daily-sip.md
@@ -35029,6 +35078,18 @@ Daily provisions phone numbers and delivers calls to your Pipecat Cloud agent th
   </Card>
 </CardGroup>
 
+## Daily SIP Trunk
+
+A Daily SIP trunk takes calls from your own carrier or PBX and starts a session with your agent for each one, in a Daily room or on a per-call SIP account.
+
+<Card
+  title="Daily SIP Trunk"
+  icon="phone"
+  href="/pipecat-cloud/guides/telephony/daily-sip-trunk"
+>
+  Point a Daily SIP trunk's webhook at your agent.
+</Card>
+
 ## Common Topics
 
 - **[Regional endpoints](/pipecat-cloud/guides/regions#regional-websocket-endpoints)**: Reduce latency by connecting to the region closest to your agent.
@@ -35886,6 +35947,141 @@ After configuring your dial-out functionality, you can implement a Pipecat bot t
   Complete example of a Pipecat bot implementation that handles both incoming
   (dial-in) and outgoing (dial-out) calls with voicemail detection
 </Card>
+
+# Daily SIP Trunk on Pipecat Cloud
+Source: https://docs.pipecat.ai/pipecat-cloud/guides/telephony/daily-sip-trunk.md
+
+Point a Daily SIP trunk at a Pipecat Cloud agent: the webhook URL, room trunks on DailyTransport, sip_client trunks on SIPTransport.
+
+A Daily SIP trunk takes calls from your carrier or PBX and sends a signed notification for each one to a webhook. Pipecat Cloud serves that webhook for every agent: it verifies the notification, answers Daily in time, and starts a session. This page covers what is specific to Pipecat Cloud. The trunk itself, its security options, and the notification are in [Daily SIP Trunk](/pipecat/telephony/daily-sip-trunk).
+
+## What the Bot Gets
+
+Both trunk types use the same webhook. Pipecat Cloud reads the type from each notification. [Choose a Trunk Type](/pipecat/telephony/daily-sip-trunk#choose-a-trunk-type) compares them:
+
+|                             | Room trunk                                                                     | `sip_client` trunk                                                     |
+| --------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| Daily provisions, per call  | A Daily room, from the trunk's `room_template`                                 | A SIP account                                                          |
+| The session receives        | The room URL, an owner token for the room, and the notification as its body    | The notification as its body, with the account in `body["sip_client"]` |
+| `create_transport()` builds | [`DailyTransport`](/api-reference/server/services/transport/daily)             | [`SIPTransport`](/api-reference/server/services/transport/sip)         |
+| Daily connects the caller   | Once the bot has joined the room, which triggers the SIP worker's registration | Once the bot has registered the account, which triggers the forwarding |
+
+## Prerequisites
+
+- A deployed agent.
+- The trunk must be on your organization's Daily domain, created with its Daily API key: `pipecat cloud auth whoami` shows the key. Pipecat Cloud verifies each notification against the trunk on that domain and refuses a trunk on any other domain.
+- For a room trunk, a payment method on the organization, or an active trial. Pipecat Cloud mints the bot's room token with the organization's Daily API key, which needs one of them.
+
+## Set the Webhook URL
+
+Set the trunk's `notification.webhook_url` to your agent's SIP-trunk webhook:
+
+```
+https://api.pipecat.daily.co/v1/public/webhooks/{organization_name}/{agent_name}/sip-trunk
+```
+
+`{organization_name}` is your organization name, the value in the **Organization ID** column of `pipecat cloud organizations list`. `{agent_name}` is your agent's name. Every call on the trunk starts a session with that agent.
+
+Pipecat Cloud reads the trunk's signing secret from Daily for each notification, so you don't copy it anywhere, and a rotated secret applies at once.
+
+## Create the Trunk
+
+Both trunk types use the webhook URL above. Omit `notification.hmac`: Daily generates the secret and Pipecat Cloud reads it. [Create and Secure a Trunk](/pipecat/telephony/daily-sip-trunk#create-and-secure-a-trunk) covers the other fields and the inbound security options.
+
+<Tabs>
+  <Tab title="Room trunk">
+
+```bash
+curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
+  -H "Authorization: Bearer $DAILY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "trunk_name": "support",
+    "room_template": {"sip": {"display_name": "Support Bot"}},
+    "trunk_config": {"allowed_ips": ["203.0.113.0/24"], "exp_offset": 7500},
+    "notification": {"webhook_url": "https://api.pipecat.daily.co/v1/public/webhooks/{organization_name}/{agent_name}/sip-trunk"}
+  }'
+```
+
+  </Tab>
+  <Tab title="sip_client trunk">
+
+```bash
+curl -s -X POST "https://api.daily.co/v1/sip-trunk" \
+  -H "Authorization: Bearer $DAILY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "trunk_name": "support",
+    "trunk_type": "sip_client",
+    "trunk_config": {"allowed_ips": ["203.0.113.0/24"]},
+    "sip_client_template": {"transport": "tls"},
+    "notification": {"webhook_url": "https://api.pipecat.daily.co/v1/public/webhooks/{organization_name}/{agent_name}/sip-trunk"}
+  }'
+```
+
+  </Tab>
+</Tabs>
+
+For a room trunk, `exp_offset` sets the room's lifetime; see [Call Length](#call-length).
+
+While it creates the trunk, Daily sends a signed `sip_trunk.test` request to the webhook. Pipecat Cloud answers it with 200 when the organization and agent in the URL exist, and with 404 otherwise, which fails the create with a 400.
+
+Then point your carrier or PBX at the `sip_uri` in the response, as described in [Connect a Carrier or PBX](/pipecat/telephony/daily-sip-trunk#connect-a-carrier-or-pbx).
+
+## Write the Bot
+
+`create_transport()` builds the transport from what the session receives, so one bot serves both trunk types. The notification is the session's body, so the caller's details are in `runner_args.body["call"]`:
+
+```python
+from pipecat.runner.utils import create_transport
+
+
+async def bot(runner_args):
+    transport = await create_transport(runner_args)
+    call = runner_args.body["call"]  # From, To, sipHeaders, and the rest of the call
+```
+
+### Room Trunks
+
+The bot is usually in the room before the caller: Pipecat Cloud answers Daily as soon as the session starts, and Daily holds the caller until then. When the bot joins the room, the room's SIP worker registers and Daily connects the caller. `create_transport()` builds the `DailyTransport` for the room, from the same `DailyRunnerArguments` a self-hosted handler builds. [Start the Bot](/pipecat/telephony/daily-sip-trunk#start-the-bot) has the greeting handler and the rules for the bot's timeout and for when it may leave.
+
+Daily connects the caller itself, so the bot needs no `dialin_settings` and no Daily API key, unlike [Daily PSTN dial-in](/pipecat-cloud/guides/telephony/daily-dial-in). Dial-out, transfers, and recording work only if the trunk's `room_template` enables them; see [Daily SIP](/pipecat/telephony/daily-sip).
+
+### SIP Client Trunks
+
+`create_transport()` reads the account from `body["sip_client"]` and registers it with [`SIPTransport`](/api-reference/server/services/transport/sip), as in [Start the SIPTransport Bot](/pipecat/telephony/daily-sip-trunk#start-the-siptransport-bot). Daily holds the caller until the registration arrives, then forwards the call. The agent's image needs the `sip` extra (`pipecat-ai[sip]`), which installs [baresip-python](https://pypi.org/project/baresip-python/), the SIP stack.
+
+The same `on_first_participant_joined` handler as in [Room Trunks](#room-trunks) greets the caller, because `SIPTransport` fires it once per call. The account registers over the trunk's `sip_client_template.transport`, TLS unless you set another. For the stack's settings, NAT, and a symptom table for registration and audio problems, see the [runner guide's SIP section](/api-reference/server/utilities/runner/guide#sip-transport-sip).
+
+## Call Length
+
+The session ends at your agent's [maximum session duration](/pipecat-cloud/fundamentals/active-sessions#session-duration-limits), whichever trunk type it serves.
+
+- **Room trunk**: Daily sets the room's `exp` from the trunk's `trunk_config.exp_offset` (default 3600 seconds). Daily's [trunk guide](https://docs.daily.co/docs/guides/features/dial-in-dial-out/sip-trunk#create-a-trunk) calls it the room's lifetime and says to size it to your longest call, which on Pipecat Cloud is at most the agent's maximum session duration. For example, an `exp_offset` of 7500 seconds allows a 7200-second session plus five minutes. The bot's token expires at the room's `exp`, or five minutes after the maximum session duration, whichever is earlier.
+- **`sip_client` trunk**: the account expires at `sip_client.expires_at`. End the call before then if your maximum session duration is longer. A call connected by [`sip_call_transfer()`](/api-reference/server/services/transport/sip#sip_call_transfer) outlives the pipeline, and the session stays occupied until that call ends.
+
+## Duplicates and Retries
+
+Pipecat Cloud starts a session for each notification it accepts and does not deduplicate. [Make the Handler Idempotent](/pipecat/telephony/daily-sip-trunk#make-the-handler-idempotent) describes the failover and retry cases.
+
+- A carrier failover sends a second notification marked `call.duplicate: true`, with its own room or account. It gets its own session. One of the two receives the caller; the other leaves on its no-caller timeout.
+- If Daily retries a notification whose first answer it did not receive, the retry starts a second session. On a room trunk, both bots join the same room.
+
+## Troubleshooting
+
+Daily retries a refused notification while its time budget lasts, as described in [Respond Within the Budget](/pipecat/telephony/daily-sip-trunk#respond-within-the-budget). When every attempt fails, the caller hears `480 Notification Failed` after about 12 seconds.
+
+| Pipecat Cloud answers                                                                        | Cause                                                                                                                                              |
+| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 404 `Service not found`                                                                      | The organization or agent name in the webhook URL is wrong. On `sip_trunk.test`, this fails the trunk's create or update.                          |
+| 404 `SIP trunk not found for this domain`                                                    | The trunk isn't on your organization's Daily domain.                                                                                               |
+| 400 `PCC-1001`                                                                               | The agent has no deployment ready to take the call.                                                                                                |
+| 402                                                                                          | The organization has reached its spend limit.                                                                                                      |
+| 429 [`PCC-AGENT-AT-CAPACITY`](/pipecat-cloud/fundamentals/error-codes#pcc-agent-at-capacity) | The agent is at its maximum number of sessions.                                                                                                    |
+| 401 `Invalid webhook signature`                                                              | The request was not signed with the trunk's secret: a replay, or not from Daily.                                                                   |
+| 400 `Invalid SIP-trunk field`                                                                | The notification is malformed, names a room that has expired, or names a room outside your organization's Daily domain. Daily sends none of these. |
+| 500 `Failed to get Daily API key`                                                            | A room trunk's organization has no payment method and no active trial.                                                                             |
+| 503                                                                                          | A temporary failure reaching Daily or the agent's region. Daily retries it.                                                                        |
 
 # Pipecat Enterprise
 Source: https://docs.pipecat.ai/pipecat-cloud/enterprise/overview.md
@@ -44001,6 +44197,7 @@ Audio filters reduce background noise and isolate the speaker's voice in the inp
 | [Hecttor](/api-reference/server/services/audio-filters/hecttor)                 | `uv add pipecat-hecttor`                              | Community  |
 | [Koala](/api-reference/server/services/audio-filters/koala-filter)              | `uv add "pipecat-ai[koala]"`                          | Pipecat    |
 | [Krisp VIVA](/api-reference/server/services/audio-filters/krisp-viva-filter)    | [Install the Krisp SDK](/pipecat/features/krisp-viva) | Pipecat    |
+| [packethush](/api-reference/server/services/audio-filters/packethush)           | `uv add pipecat-packethush`                           | Community  |
 | [pipecat-effects](/api-reference/server/services/audio-filters/pipecat-effects) | `uv add pipecat-effects`                              | Community  |
 | [RNNoise](/api-reference/server/services/audio-filters/rnnoise-filter)          | `uv add "pipecat-ai[rnnoise]"`                        | Pipecat    |
 | [VoxLock](/api-reference/server/services/audio-filters/voxlock)                 | `uv add "voxlock[pipecat]"`                           | Community  |
@@ -44209,7 +44406,7 @@ Speech-to-Text services receive and audio input and output transcriptions.
 | [ElevenLabs](/api-reference/server/services/stt/elevenlabs)     | `uv add "pipecat-ai[elevenlabs]"`                                                            | Pipecat    |
 | [Fal Wizper](/api-reference/server/services/stt/fal)            | `uv add "pipecat-ai[fal]"`                                                                   | Pipecat    |
 | [Floe](/api-reference/server/services/stt/floe)                 | `uv add pipecat-floe`                                                                        | Community  |
-| [Fonada](/api-reference/server/services/stt/fonada)             | `uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"` | Community  |
+| [FonadaLabs](/api-reference/server/services/stt/fonadalabs)     | `uv add pipecat-fonadalabs` | Community  |
 | [FunASR](/api-reference/server/services/stt/funasr)             | `uv add "pipecat-ai[funasr]"`                                                                | Pipecat    |
 | [Giggy](/api-reference/server/services/stt/giggy)               | `uv add "pipecat-giggy>=0.2.0"`                                                              | Community  |
 | [Gladia](/api-reference/server/services/stt/gladia)             | `uv add "pipecat-ai[gladia]"`                                                                | Pipecat    |
@@ -44255,6 +44452,7 @@ For the services and models that perform expression tags, such as laughter or a 
 
 | Service                                                           | Setup                                                                                                 | Maintainer |
 | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------- |
+| [Aniwaffle](/api-reference/server/services/tts/aniwaffle)         | `uv add "pipecat-aniwaffle @ git+https://github.com/NaryaAI/pipecat-aniwaffle"`                       | Community  |
 | [AssemblyAI](/api-reference/server/services/tts/assemblyai)       | `uv add "pipecat-ai[assemblyai]"`                                                                     | Pipecat    |
 | [Async](/api-reference/server/services/tts/asyncai)               | `uv add "pipecat-ai[asyncai]"`                                                                        | Pipecat    |
 | [AWS Polly](/api-reference/server/services/tts/aws)               | `uv add "pipecat-ai[aws]"`                                                                            | Pipecat    |
@@ -44272,7 +44470,7 @@ For the services and models that perform expression tags, such as laughter or a 
 | [ElevenLabs](/api-reference/server/services/tts/elevenlabs)       | `uv add "pipecat-ai[elevenlabs]"`                                                                     | Pipecat    |
 | [Fish](/api-reference/server/services/tts/fish)                   | `uv add "pipecat-ai[fish]"`                                                                           | Pipecat    |
 | [Floe](/api-reference/server/services/tts/floe)                   | `uv add pipecat-floe`                                                                                 | Community  |
-| [Fonada](/api-reference/server/services/tts/fonada)               | `uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"`          | Community  |
+| [FonadaLabs](/api-reference/server/services/tts/fonadalabs)       | `uv add pipecat-fonadalabs`          | Community  |
 | [Gandr](/api-reference/server/services/tts/gandr)                 | `uv add pipecat-gandr`                                                                                | Community  |
 | [Gnani](/api-reference/server/services/tts/gnani)                 | `uv add pipecat-gnani`                                                                                | Community  |
 | [Giggy](/api-reference/server/services/tts/giggy)                 | `uv add pipecat-giggy`                                                                                | Community  |
@@ -44356,6 +44554,7 @@ Transports exchange audio and video streams between the user and bot.
 | [SIP](/api-reference/server/services/transport/sip)                             | `uv add "pipecat-ai[sip]"`                    | Pipecat    |
 | [SmallWebRTC](/api-reference/server/services/transport/small-webrtc)            | `uv add "pipecat-ai[webrtc]"`                 | Pipecat    |
 | [Tavus](/api-reference/server/services/transport/tavus)                         | `uv add "pipecat-ai[tavus]"`                  | Pipecat    |
+| [Telegram](/api-reference/server/services/transport/telegram)                   | `uv add pipecat-telegram`                     | Community  |
 | [Vonage Video Connector](/api-reference/server/services/transport/vonage)       | `uv add "pipecat-ai[vonage-video-connector]"` | Pipecat    |
 | [WebSocket](/api-reference/server/services/transport/websocket-server)          | `uv add "pipecat-ai[websocket]"`              | Pipecat    |
 | [WhatsApp](/api-reference/server/services/transport/whatsapp)                   | `uv add "pipecat-ai[webrtc]"`                 | Pipecat    |
@@ -45578,6 +45777,8 @@ async def on_dialin_ready(transport, sip_endpoint):
 
 Lifecycle events for dial-in calls. All receive `(transport, data)` where `data` is a `dict` with event details.
 
+The `data` of `on_dialin_error` and `on_dialin_warning` carries the description under `errorMsg`.
+
 ```python
 @transport.event_handler("on_dialin_connected")
 async def on_dialin_connected(transport, data):
@@ -45591,6 +45792,8 @@ async def on_dialin_error(transport, data):
 ### Telephony: Dial-out
 
 Events for monitoring outgoing phone calls. All receive `(transport, data)` where `data` is a `dict` with event details.
+
+The `data` of `on_dialout_error` and `on_dialout_warning` carries the description under `errorMsg`. The `data` of `on_dialout_stopped` carries `sipStatusCode` and `sipReasonPhrase`.
 
 | Event                  | Description                |
 | ---------------------- | -------------------------- |
@@ -46011,6 +46214,22 @@ See the [complete example](https://github.com/pipecat-ai/pipecat/blob/main/examp
 - Avatar selection and streaming configuration
 - Pipeline integration with TTS
 - Event handling for participant management
+
+## Joining the session
+
+`HeyGenTransport.join_url` is a LiveKit Meet link that joins the avatar session as the user. It is `None` until the session starts, so read it once `on_connected` fires.
+
+```python
+@transport.event_handler("on_connected")
+async def on_connected(transport):
+    print(f"Join the avatar session: {transport.join_url}")
+```
+
+<Warning>
+  The link carries the session's client access token. Anyone who has it can join
+  the session as the user while the token is valid, so hand it only to that user
+  and keep it out of logs.
+</Warning>
 
 ## Event Handlers
 
@@ -47610,7 +47829,7 @@ async def on_connected(transport, data=None):
 
 ### Creating the transport with the runner
 
-Under the development runner, or on Pipecat Cloud, `create_transport()` builds the connection from the runner arguments, so the bot code is the same everywhere. For a Daily SIP trunk, the account comes from the notification's `sip_client` block; see [Daily SIP Trunk](/pipecat/telephony/daily-sip-trunk#start-the-siptransport-bot):
+Under the development runner, or on Pipecat Cloud, `create_transport()` builds the connection from the runner arguments, so the bot code is the same everywhere. For a Daily SIP trunk, the account comes from the notification's `sip_client` block; see [Daily SIP Trunk](/pipecat/telephony/daily-sip-trunk#start-the-siptransport-bot), or [on Pipecat Cloud](/pipecat-cloud/guides/telephony/daily-sip-trunk#sip-client-trunks), where the platform serves the webhook:
 
 ```python
 from pipecat.runner.utils import create_transport
@@ -48443,6 +48662,233 @@ async def on_client_disconnected(transport, participant):
 
 - [Events Overview](/api-reference/server/events/overview) - Overview of all events in Pipecat
 - [Client SDK Integration](/api-reference/client/js/transports/daily)
+
+# Telegram Transport
+Source: https://docs.pipecat.ai/api-reference/server/services/transport/telegram.md
+
+TelegramCallTransport connects a Pipecat pipeline to a Telegram private call that the bot makes or answers.
+
+## Overview
+
+`TelegramCallTransport` connects a pipeline to a Telegram private call: the bot rings a person, or answers when they call. The bot's side is a Telegram user account, because the Telegram Bot API has no calls. Audio goes through [py-tgcalls](https://github.com/pytgcalls/pytgcalls), login and signaling through [Telethon](https://github.com/LonamiWebs/Telethon).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/de-don/pipecat-telegram"
+  >
+    Source code, documentation, and issues
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/pipecat-telegram/"
+  >
+    The `pipecat-telegram` package on PyPI
+  </Card>
+  <Card
+    title="Example Bot"
+    icon="play"
+    href="https://github.com/de-don/pipecat-telegram/blob/main/examples/bot.py"
+  >
+    A voice bot that calls, answers, and hangs up
+  </Card>
+  <Card title="Telegram API" icon="key" href="https://my.telegram.org">
+    Create an API id and hash
+  </Card>
+</CardGroup>
+
+## Installation
+
+```bash
+uv add pipecat-telegram
+```
+
+## Prerequisites
+
+### Telegram Account Setup
+
+You need:
+
+1. **A Telegram account for the bot**, separate from the account of the person it talks to
+2. **An API id and hash** for that account, from [my.telegram.org](https://my.telegram.org)
+3. **The numeric user id** of the person the bot talks to, which the [example bot](https://github.com/de-don/pipecat-telegram#run-the-example) prints for a username
+
+<Warning>
+  Telegram may limit or ban accounts used for automation. Use an account you can
+  afford to lose, and call only people who expect it.
+</Warning>
+
+### Required Environment Variables
+
+The transport reads no environment variables. The samples on this page use:
+
+- `TELEGRAM_API_ID`: API id of the bot's account
+- `TELEGRAM_API_HASH`: API hash of the bot's account
+- `TELEGRAM_USER_ID`: Numeric id of the person the bot talks to
+
+## Configuration
+
+```python
+from pipecat_telegram import TelegramCallTransport, TelegramLine, TelegramParams
+```
+
+### TelegramLine
+
+The line to one Telegram user. Create one before `calls.start()` and use it for every call.
+
+<ParamField path="calls" type="PyTgCalls" required>
+  The py-tgcalls client of the bot's account.
+</ParamField>
+
+<ParamField path="allowed_user_id" type="int" required>
+  Numeric id of the only user the bot calls and answers. Calls from anybody else
+  are ignored.
+</ParamField>
+
+### TelegramCallTransport
+
+One call. It starts and ends with the pipeline, and a transport cannot be used twice.
+
+<ParamField path="line" type="TelegramLine" required>
+  The line to the user.
+</ParamField>
+
+<ParamField path="ring" type="bool" required>
+  `True` to ring the user, `False` to answer after `line.wait_for_call()`.
+</ParamField>
+
+<ParamField path="params" type="TransportParams | None" default="None">
+  Audio settings. Fields that are not set take the defaults of `TelegramParams`.
+</ParamField>
+
+<ParamField path="max_call_secs" type="float" default="1200">
+  Longest duration of a call in seconds, after which the bot hangs up.
+</ParamField>
+
+<ParamField path="name" type="str | None" default="None">
+  Optional name for the transport.
+</ParamField>
+
+<ParamField path="input_name" type="str | None" default="None">
+  Optional name for the input processor.
+</ParamField>
+
+<ParamField path="output_name" type="str | None" default="None">
+  Optional name for the output processor.
+</ParamField>
+
+### TelegramParams
+
+`TelegramParams` extends [`TransportParams`](/api-reference/server/services/transport/transport-params) with these defaults:
+
+| Parameter                    | Type             | Default | Description                                                |
+| ---------------------------- | ---------------- | ------- | ---------------------------------------------------------- |
+| `audio_in_enabled`           | `bool`           | `True`  | Whether the bot hears the user.                            |
+| `audio_out_enabled`          | `bool`           | `True`  | Whether the user hears the bot.                            |
+| `audio_out_10ms_chunks`      | `int`            | `2`     | Number of 10 ms chunks per output buffer.                  |
+| `audio_out_end_silence_secs` | `int`            | `1`     | Seconds of silence sent after an `EndFrame`.               |
+| `audio_out_sample_rate`      | `Literal[48000]` | `48000` | Output sample rate in Hz. Other values raise an error.     |
+| `audio_out_channels`         | `Literal[1]`     | `1`     | Number of output channels. Other values raise an error.    |
+| `audio_out_destinations`     | `list[str]`      | `[]`    | Not supported by a call. A non-empty list raises an error. |
+
+## Usage
+
+### Calling a User
+
+The first run asks for the login of the bot's account and keeps it in a session file:
+
+```python
+import asyncio
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.workers.runner import WorkerRunner
+from pytgcalls import PyTgCalls
+from telethon import TelegramClient
+
+from pipecat_telegram import TelegramCallTransport, TelegramLine
+
+
+async def main():
+    api_id, api_hash = int(os.getenv("TELEGRAM_API_ID")), os.getenv("TELEGRAM_API_HASH")
+    async with TelegramClient("bot", api_id, api_hash) as client:
+        calls = PyTgCalls(client)
+        line = TelegramLine(calls, allowed_user_id=int(os.getenv("TELEGRAM_USER_ID")))
+        await calls.start()
+
+        transport = TelegramCallTransport(line, ring=True)
+        # Your STT, LLM, and TTS go between the two.
+        worker = PipelineWorker(Pipeline([transport.input(), transport.output()]))
+
+        @transport.event_handler("on_client_disconnected")
+        @transport.event_handler("on_call_failed")
+        async def on_call_over(transport, user_id_or_reason):
+            await worker.cancel()
+
+        runner = WorkerRunner()
+        await runner.add_workers(worker)
+        await runner.run()
+
+
+asyncio.run(main())
+```
+
+### Answering Calls
+
+Wait for the user to call, then run a pipeline with a transport that does not ring:
+
+```python
+await line.wait_for_call()
+transport = TelegramCallTransport(line, ring=False)
+```
+
+### Hanging Up
+
+Push an `EndWorkerFrame` downstream to hang up once the speech before it has played, for example from a function the LLM calls:
+
+```python
+from pipecat.frames.frames import EndWorkerFrame, TTSSpeakFrame
+
+await params.llm.push_frame(TTSSpeakFrame("Goodbye!"))
+await params.llm.push_frame(EndWorkerFrame())
+```
+
+`await transport.hang_up()` ends the call at once.
+
+## Notes
+
+- **Session file**: It gives full access to the bot's Telegram account. Keep it private, and use it in one process at a time.
+- **User lookup**: Telethon finds a user by id only after the session has seen them, so look the username up once with the same session file.
+- **Echo**: The transport does not cancel echo. If the bot hears itself on a speakerphone, use a headset or the earpiece.
+
+## Event Handlers
+
+| Event                    | Description                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------ |
+| `on_client_connected`    | The call is established. Speech from before this event is dropped, so greet the user here. |
+| `on_client_disconnected` | An established call ended, whoever ended it.                                               |
+| `on_call_failed`         | The call was not established: not answered, declined, busy, or the bot hung up first.      |
+
+The pipeline keeps running after the last two, so cancel its worker there:
+
+```python
+@transport.event_handler("on_client_connected")
+async def on_client_connected(transport, user_id):
+    await worker.queue_frame(TTSSpeakFrame("Hi! How can I help?"))
+
+
+@transport.event_handler("on_call_failed")
+async def on_call_failed(transport, reason):
+    print(f"No call: {reason}")  # No call: not answered
+    await worker.cancel()
+```
+
+## Compatibility
+
+Tested with Pipecat v1.19.0 on Python 3.11 to 3.13. The package is an alpha: short calls were tested on macOS with Apple Silicon, while long calls and calls from Linux are untested. See the [source repository](https://github.com/de-don/pipecat-telegram) for the latest tested version and changelog.
 
 # Vonage Video Connector Transport
 Source: https://docs.pipecat.ai/api-reference/server/services/transport/vonage.md
@@ -53866,11 +54312,11 @@ Before using Azure STT services, you need:
 
 ### Settings
 
-Runtime-configurable settings passed via the `settings` constructor argument using `AzureSTTService.Settings(...)`. These can be updated mid-conversation with `STTUpdateSettingsFrame`; a change to `language`, `profanity`, `segmentation_silence_timeout_ms`, or `post_processing_option` restarts recognition. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
+Runtime-configurable settings passed via the `settings` constructor argument using `AzureSTTService.Settings(...)`. These can be updated mid-conversation with `STTUpdateSettingsFrame`; a change to `model`, `language`, `profanity`, `segmentation_silence_timeout_ms`, or `post_processing_option` restarts recognition. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
 | Parameter                         | Type                             | Default          | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | --------------------------------- | -------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`                           | `str`                            | `None`           | Not sent by this service; reported only as the model name in metrics and traces. _(Inherited from base STT settings.)_                                                                                                                                                                                                                                                                                                                                                                                   |
+| `model`                           | `str`                            | `None`           | Azure speech model the recognizer runs, such as `"azure-transcribe-streaming"`. `None` keeps Azure's standard real-time model. A named model must be served from the resource's region. See [Azure Transcribe Streaming](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/azure-transcribe-streaming-speech-sdk). _(Inherited from base STT settings.)_                                                                                                                                |
 | `language`                        | `Language \| str`                | `Language.EN_US` | Language for speech recognition. _(Inherited from base STT settings.)_                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `profanity`                       | `"raw" \| "masked" \| "removed"` | `None`           | How Azure handles profanity in transcripts. `"raw"` returns text as recognized with no masking, `"masked"` replaces profane words with `****` (Azure default), `"removed"` drops profane words. Default `None` keeps Azure SDK default (`"masked"`). Use `"raw"` for non-English deployments where Azure's profanity filter over-eagerly masks ordinary words.                                                                                                                                           |
 | `segmentation_silence_timeout_ms` | `int`                            | `None`           | How much silence Azure allows inside a phrase, in milliseconds, before it finalizes the recognition and emits a transcript. Azure accepts 100–5000; its default is 500. Lower values finalize sooner, at the cost of splitting phrases that contain pauses; higher values keep slow or hesitant speech in one transcript. See [phrase segmentation](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/how-to-recognize-speech#change-how-silence-is-handled) for configuration details. |
@@ -55556,20 +56002,20 @@ async with aiohttp.ClientSession() as session:
 
 Runtime-configurable settings passed via the `settings` constructor argument using `DeepgramFluxSTTService.Settings(...)`. These can be updated mid-conversation with `STTUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter             | Type              | Default             | Description                                                                                                                                                                                            | Update behavior                 |
-| --------------------- | ----------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
-| `model`               | `str`             | `"flux-general-en"` | Deepgram Flux model to use. _(Inherited from base STT settings.)_                                                                                                                                      | reconnect                       |
-| `language`            | `Language \| str` | `None`              | Not sent to Flux. Use `model="flux-general-multi"` with `language_hints` to choose languages. _(Inherited from base STT settings.)_                                                                    |                                 |
-| `eager_eot_threshold` | `float`           | `None`              | Confidence at which Flux sends an EagerEndOfTurn prediction. Lower values predict earlier and are withdrawn more often. `None` sends no predictions; `enable_eager_end_of_turn=True` sets it to `0.5`. | configure                       |
-| `eot_threshold`       | `float`           | `None`              | End-of-turn confidence threshold (default 0.7). Lower = faster turn endings.                                                                                                                           | configure                       |
-| `eot_timeout_ms`      | `int`             | `None`              | Time in ms after speech to finish a turn regardless of confidence (default 5000).                                                                                                                      | configure                       |
-| `keyterm`             | `list`            | `[]`                | Key terms to boost recognition accuracy for specialized terminology.                                                                                                                                   | configure                       |
-| `min_confidence`      | `float`           | `None`              | Minimum average confidence required to produce a `TranscriptionFrame`.                                                                                                                                 | local                           |
-| `numerals`            | `bool`            | `None`              | Convert spoken numbers to numeral form (e.g. "twenty three" → "23").                                                                                                                                   | configure                       |
-| `profanity_filter`    | `bool`            | `None`              | Mask recognized profanity in the transcript.                                                                                                                                                           | configure                       |
-| `redact`              | `str`             | `None`              | Remove sensitive numbers from the transcript: `"numbers"` or `"aggressive_numbers"`.                                                                                                                   | reconnect                       |
-| `redact_usage`        | `bool`            | `None`              | Store keyterms as `[REDACTED]` in Deepgram's usage records. Turning it on applies to the live connection; turning it off reconnects, since Flux keeps it on for the rest of a connection.              | configure (on), reconnect (off) |
-| `language_hints`      | `list[Language]`  | `None`              | Languages to bias transcription toward. Only honored by `flux-general-multi`. Empty list clears hints; `None` means auto-detect.                                                                       | configure                       |
+| Parameter             | Type              | Default             | Description                                                                                                                                                                                                                                                                                                  | Update behavior                 |
+| --------------------- | ----------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
+| `model`               | `str`             | `"flux-general-en"` | Deepgram Flux model to use. A bare name (`flux-general-en`, `flux-general-multi`) gets the version Deepgram currently serves; a versioned name (`flux-general-en-v1.0`, `flux-general-en-v1.5`, `flux-general-multi-v1.0`, `flux-general-multi-v1.5`) pins one. _(Inherited from base STT settings.)_        | reconnect                       |
+| `language`            | `Language \| str` | `None`              | Not sent to Flux. Use `model="flux-general-multi"` with `language_hints` to choose languages. _(Inherited from base STT settings.)_                                                                                                                                                                          |                                 |
+| `eager_eot_threshold` | `float`           | `None`              | Confidence at which Flux sends an EagerEndOfTurn prediction. Lower values predict earlier and are withdrawn more often. `None` sends no predictions; `enable_eager_end_of_turn=True` sets it to `0.5`.                                                                                                       | configure                       |
+| `eot_threshold`       | `float`           | `None`              | End-of-turn confidence threshold (default 0.7). Lower = faster turn endings.                                                                                                                                                                                                                                 | configure                       |
+| `eot_timeout_ms`      | `int`             | `None`              | Time in ms after speech to finish a turn regardless of confidence (default 5000).                                                                                                                                                                                                                            | configure                       |
+| `keyterm`             | `list`            | `[]`                | Key terms to boost recognition accuracy for specialized terminology.                                                                                                                                                                                                                                         | configure                       |
+| `min_confidence`      | `float`           | `None`              | Minimum average confidence required to produce a `TranscriptionFrame`.                                                                                                                                                                                                                                       | local                           |
+| `numerals`            | `bool`            | `None`              | Convert spoken numbers to numeral form (e.g. "twenty three" → "23").                                                                                                                                                                                                                                         | configure                       |
+| `profanity_filter`    | `bool`            | `None`              | Mask recognized profanity in the transcript.                                                                                                                                                                                                                                                                 | configure                       |
+| `redact`              | `str`             | `None`              | Remove sensitive numbers from the transcript: `"numbers"` or `"aggressive_numbers"`.                                                                                                                                                                                                                         | reconnect                       |
+| `redact_usage`        | `bool`            | `None`              | Store keyterms as `[REDACTED]` in Deepgram's usage records. Turning it on applies to the live connection; turning it off reconnects, since Flux keeps it on for the rest of a connection.                                                                                                                    | configure (on), reconnect (off) |
+| `language_hints`      | `list[Language]`  | `None`              | Languages to bias transcription toward. Only honored by `flux-general-multi` and its versioned names. `flux-general-multi-v1.5` supports 55 languages; `-v1.0` accepts only de, en, es, fr, hi, it, ja, nl, pt, and ru, and Deepgram rejects other hints. Empty list clears hints; `None` means auto-detect. | configure                       |
 
 <Note>
   **configure**: Updated via `Configure` message over the existing connection
@@ -55658,7 +56104,7 @@ This sends a `Configure` message to Deepgram over the existing WebSocket connect
 - **VAD is optional**: When Flux drives turn detection, a VAD (such as `SileroVADAnalyzer`, set with `LLMUserAggregatorParams(vad_analyzer=...)`) is not required for core functionality. Include one if you want useful STT metrics; omit it otherwise.
 - **Reconnection**: When the connection drops, or the first connection fails, the service reconnects in the background; audio that arrives meanwhile isn't transcribed. A user turn in progress when the connection drops ends with the transcript received so far, and speech after the reconnect starts a new turn. After three consecutive attempts fail to produce a connection that stays up, the service reports itself unable to do its job, so a [`ServiceSwitcher`](/api-reference/server/composite-services/service-switcher) using `ServiceSwitcherStrategyFailover` moves to its next service.
 - **Eager end of turn**: With `enable_eager_end_of_turn=True`, the service answers Flux's predicted end of turn (`EagerEndOfTurn` event) ahead of the committed one, pushing an `EagerTranscriptionFrame` that triggers a speculative inference. The response is held until the turn is confirmed, and discarded if the user resumes speaking (`TurnResumed` event) or the committed transcript differs from the eager one. Each Flux `Update` event pushes an `InterimTranscriptionFrame` holding the transcript of the turn so far, and also fires the `on_update` event.
-- **Multilingual support**: Use the `flux-general-multi` model with `language_hints` to bias transcription toward specific languages (EN, ES, FR, DE, HI, RU, PT, JA, IT, NL). `TranscriptionFrame.language` reflects the detected language for each turn. Omit hints for auto-detection or pass a subset to bias toward expected languages.
+- **Multilingual support**: Use a `flux-general-multi` model (bare or versioned) with `language_hints` to bias transcription toward specific languages. `flux-general-multi-v1.5` supports 55 languages; `flux-general-multi-v1.0` supports de, en, es, fr, hi, it, ja, nl, pt, and ru. Flux takes Chinese and Flemish by region, so `Language.ZH` and `Language.ZH_CN` are sent as `zh-CN`, `Language.ZH_HK` as `zh-HK`, and `Language.NL_BE` as `nl-BE`. `TranscriptionFrame.language` reflects the detected language for each turn. Omit hints for auto-detection or pass a subset to bias toward expected languages. Updating only `language_hints` on an English model is skipped with a warning, since English models take no hints.
 
 ### Event Handlers
 
@@ -55877,20 +56323,20 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 The Flux SageMaker service inherits all settings from `DeepgramFluxSTTService.Settings` with the same on-the-fly configuration support:
 
-| Parameter             | Type              | Default             | Description                                                                                                                                                                                            | Update behavior                 |
-| --------------------- | ----------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
-| `model`               | `str`             | `"flux-general-en"` | Deepgram Flux model to use. _(Inherited from base STT settings.)_                                                                                                                                      | reconnect                       |
-| `language`            | `Language \| str` | `None`              | Not sent to Flux. Use `model="flux-general-multi"` with `language_hints` to choose languages. _(Inherited from base STT settings.)_                                                                    |                                 |
-| `eager_eot_threshold` | `float`           | `None`              | Confidence at which Flux sends an EagerEndOfTurn prediction. Lower values predict earlier and are withdrawn more often. `None` sends no predictions; `enable_eager_end_of_turn=True` sets it to `0.5`. | configure                       |
-| `eot_threshold`       | `float`           | `None`              | End-of-turn confidence threshold (default 0.7). Lower = faster turn endings.                                                                                                                           | configure                       |
-| `eot_timeout_ms`      | `int`             | `None`              | Time in ms after speech to finish a turn regardless of confidence (default 5000).                                                                                                                      | configure                       |
-| `keyterm`             | `list`            | `[]`                | Key terms to boost recognition accuracy for specialized terminology.                                                                                                                                   | configure                       |
-| `min_confidence`      | `float`           | `None`              | Minimum average confidence required to produce a `TranscriptionFrame`.                                                                                                                                 | local                           |
-| `numerals`            | `bool`            | `None`              | Convert spoken numbers to numeral form (e.g. "twenty three" → "23").                                                                                                                                   | configure                       |
-| `profanity_filter`    | `bool`            | `None`              | Mask recognized profanity in the transcript.                                                                                                                                                           | configure                       |
-| `redact`              | `str`             | `None`              | Remove sensitive numbers from the transcript: `"numbers"` or `"aggressive_numbers"`.                                                                                                                   | reconnect                       |
-| `redact_usage`        | `bool`            | `None`              | Store keyterms as `[REDACTED]` in Deepgram's usage records. Turning it on applies to the live connection; turning it off reconnects, since Flux keeps it on for the rest of a connection.              | configure (on), reconnect (off) |
-| `language_hints`      | `list[Language]`  | `None`              | Languages to bias transcription toward. Only honored by `flux-general-multi`. Empty list clears hints; `None` means auto-detect.                                                                       | configure                       |
+| Parameter             | Type              | Default             | Description                                                                                                                                                                                                                                                                                                  | Update behavior                 |
+| --------------------- | ----------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
+| `model`               | `str`             | `"flux-general-en"` | Deepgram Flux model to use. A bare name (`flux-general-en`, `flux-general-multi`) gets the version Deepgram currently serves; a versioned name (`flux-general-en-v1.0`, `flux-general-en-v1.5`, `flux-general-multi-v1.0`, `flux-general-multi-v1.5`) pins one. _(Inherited from base STT settings.)_        | reconnect                       |
+| `language`            | `Language \| str` | `None`              | Not sent to Flux. Use `model="flux-general-multi"` with `language_hints` to choose languages. _(Inherited from base STT settings.)_                                                                                                                                                                          |                                 |
+| `eager_eot_threshold` | `float`           | `None`              | Confidence at which Flux sends an EagerEndOfTurn prediction. Lower values predict earlier and are withdrawn more often. `None` sends no predictions; `enable_eager_end_of_turn=True` sets it to `0.5`.                                                                                                       | configure                       |
+| `eot_threshold`       | `float`           | `None`              | End-of-turn confidence threshold (default 0.7). Lower = faster turn endings.                                                                                                                                                                                                                                 | configure                       |
+| `eot_timeout_ms`      | `int`             | `None`              | Time in ms after speech to finish a turn regardless of confidence (default 5000).                                                                                                                                                                                                                            | configure                       |
+| `keyterm`             | `list`            | `[]`                | Key terms to boost recognition accuracy for specialized terminology.                                                                                                                                                                                                                                         | configure                       |
+| `min_confidence`      | `float`           | `None`              | Minimum average confidence required to produce a `TranscriptionFrame`.                                                                                                                                                                                                                                       | local                           |
+| `numerals`            | `bool`            | `None`              | Convert spoken numbers to numeral form (e.g. "twenty three" → "23").                                                                                                                                                                                                                                         | configure                       |
+| `profanity_filter`    | `bool`            | `None`              | Mask recognized profanity in the transcript.                                                                                                                                                                                                                                                                 | configure                       |
+| `redact`              | `str`             | `None`              | Remove sensitive numbers from the transcript: `"numbers"` or `"aggressive_numbers"`.                                                                                                                                                                                                                         | reconnect                       |
+| `redact_usage`        | `bool`            | `None`              | Store keyterms as `[REDACTED]` in Deepgram's usage records. Turning it on applies to the live connection; turning it off reconnects, since Flux keeps it on for the rest of a connection.                                                                                                                    | configure (on), reconnect (off) |
+| `language_hints`      | `list[Language]`  | `None`              | Languages to bias transcription toward. Only honored by `flux-general-multi` and its versioned names. `flux-general-multi-v1.5` supports 55 languages; `-v1.0` accepts only de, en, es, fr, hi, it, ja, nl, pt, and ru, and Deepgram rejects other hints. Empty list clears hints; `None` means auto-detect. | configure                       |
 
 <Note>
   **configure**: Updated via `Configure` message over the existing connection
@@ -55955,7 +56401,7 @@ await worker.queue_frame(
 - **VAD is optional**: When Flux drives turn detection, a VAD (such as `SileroVADAnalyzer`, set with `LLMUserAggregatorParams(vad_analyzer=...)`) is not required for core functionality. Include one if you want useful STT metrics; omit it otherwise.
 - **Connection error handling**: When a SageMaker session or Flux connection cannot be established (for example, if the endpoint rejects a setting), the service fails with an error instead of hanging indefinitely. Session establishment and connection confirmation are each bounded by `connection_timeout` (10 seconds by default).
 - **Eager end of turn**: With `enable_eager_end_of_turn=True`, the service answers Flux's predicted end of turn (`EagerEndOfTurn` event) ahead of the committed one, pushing an `EagerTranscriptionFrame` that triggers a speculative inference. The response is held until the turn is confirmed, and discarded if the user resumes speaking (`TurnResumed` event) or the committed transcript differs from the eager one. Each Flux `Update` event pushes an `InterimTranscriptionFrame` holding the transcript of the turn so far, and also fires the `on_update` event.
-- **Multilingual support**: Use the `flux-general-multi` model with `language_hints` to bias transcription toward specific languages (EN, ES, FR, DE, HI, RU, PT, JA, IT, NL). `TranscriptionFrame.language` reflects the detected language for each turn. Omit hints for auto-detection or pass a subset to bias toward expected languages.
+- **Multilingual support**: Use a `flux-general-multi` model (bare or versioned) with `language_hints` to bias transcription toward specific languages. `flux-general-multi-v1.5` supports 55 languages; `flux-general-multi-v1.0` supports de, en, es, fr, hi, it, ja, nl, pt, and ru. Flux takes Chinese and Flemish by region, so `Language.ZH` and `Language.ZH_CN` are sent as `zh-CN`, `Language.ZH_HK` as `zh-HK`, and `Language.NL_BE` as `nl-BE`. `TranscriptionFrame.language` reflects the detected language for each turn. Omit hints for auto-detection or pass a subset to bias toward expected languages. Updating only `language_hints` on an English model is skipped with a warning, since English models take no hints.
 - **SageMaker deployment**: Requires a Deepgram Flux model deployed to an AWS SageMaker endpoint. Unlike Nova models, Flux provides native turn detection and does not require external VAD.
 - **No KeepAlive needed**: The Flux protocol uses a dynamic watchdog mechanism that sends silence when needed to maintain the connection (threshold: `max(chunk_duration * 2, watchdog_min_timeout)`), so manual KeepAlive messages are not required.
 - **No automatic reconnection**: If the SageMaker session fails to start or the stream ends mid-call, the service doesn't reconnect, so transcription stops for the rest of the session. If the session ends partway through a user turn, the turn ends with the transcript received so far.
@@ -56836,65 +57282,90 @@ Built and verified against Pipecat v1.7.0+. Check the [source
 repository](https://github.com/Floe-Labs/pipecat-floe) for the latest tested
 version and changelog.
 
-# Fonada Speech-to-Text
-Source: https://docs.pipecat.ai/api-reference/server/services/stt/fonada.md
+# FonadaLabs Speech-to-Text
+Source: https://docs.pipecat.ai/api-reference/server/services/stt/fonadalabs.md
 
-Transcribe VAD-delimited speech with FonadaLabs Kapture v3 in a Pipecat pipeline.
+Transcribe VAD-delimited speech with FonadaLabs Kapture 3.1 in a Pipecat pipeline.
 
 ## Overview
 
-`FonadaLabsSTTService` uses [FonadaLabs](https://fonada.ai/) Kapture v3 to
+`FonadaLabsSTTService` uses [FonadaLabs](https://fonada.ai/) Kapture 3.1 to
 transcribe speech in a Pipecat pipeline. It extends `SegmentedSTTService`:
 Pipecat buffers microphone audio until voice activity detection (VAD) marks the
 end of an utterance, then the service uploads that WAV segment to FonadaLabs.
 Each successful request emits a final `TranscriptionFrame`.
 
 The same community package also provides
-[Fonada text-to-speech](/api-reference/server/services/tts/fonada).
+[FonadaLabs text-to-speech](/api-reference/server/services/tts/fonadalabs).
 
 This is **segmented transcription**, not a persistent streaming STT connection.
-The current service does not emit interim transcripts. API failures emit a
-non-fatal `ErrorFrame`.
+The service does not emit interim transcripts or partial words. API failures
+emit a non-fatal `ErrorFrame`.
 
 ## Installation
 
-Install the Fonada-maintained community package from its
-[source repository](https://github.com/hiyaa-atFonada/pipecat-fonadalabs):
+Install version 0.2.0 of the FonadaLabs-maintained community package from
+[PyPI](https://pypi.org/project/pipecat-fonadalabs/):
 
 ```bash
-uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"
+uv add pipecat-fonadalabs
 ```
+
+For the source code and examples, see the
+[GitHub repository](https://github.com/hiyaa-atFonada/pipecat-fonadalabs).
 
 For the [microphone example](https://github.com/hiyaa-atFonada/pipecat-fonadalabs/blob/main/examples/foundational.py),
 install its optional dependencies as well:
 
 ```bash
-uv add "pipecat-fonadalabs[examples] @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"
+uv add "pipecat-fonadalabs[examples]"
 ```
 
 ## Prerequisites
 
 Create a FonadaLabs API key and set `FONADALABS_API_KEY` on your application
-server. Set `FONADALABS_LANGUAGE` to a supported language code if you want a
-default other than English. The service also accepts `api_key=` and `language=`
-constructor arguments. A VAD analyzer must be present in the pipeline so that
-Pipecat can delimit utterances.
+server. Pass `language=` with a supported language code, or `"auto"` for
+automatic detection. The service defaults to English. The
+[microphone example](https://github.com/hiyaa-atFonada/pipecat-fonadalabs/blob/main/examples/foundational.py)
+also reads `FONADALABS_LANGUAGE`. The service accepts `api_key=` and
+`language=` constructor arguments. A VAD analyzer must be present in the
+pipeline so that Pipecat can delimit utterances.
 
 ## Configuration
 
-| Parameter         | Default                 | Description                                                                        |
-| ----------------- | ----------------------- | ---------------------------------------------------------------------------------- |
-| `api_key`         | `FONADALABS_API_KEY`    | Bearer API key; use a server-side secret.                                          |
-| `language`        | `Language.EN`           | Transcription language; `hi-IN` is sent as `hi`.                                   |
-| `settings`        | `None`                  | Optional `FonadaLabsSTTService.Settings` update, merged with constructor defaults. |
-| `request_timeout` | `30.0`                  | Total seconds allowed per HTTP request.                                            |
-| `max_retries`     | `2`                     | Retries for rate limits and transient failures.                                    |
-| `base_url`        | `https://api.fonada.ai` | API origin.                                                                        |
+| Parameter           | Default                 | Description                                                                            |
+| ------------------- | ----------------------- | -------------------------------------------------------------------------------------- |
+| `api_key`           | `FONADALABS_API_KEY`    | Bearer API key; use a server-side secret.                                              |
+| `language`          | `Language.EN`           | Transcription language; `hi-IN` is sent as `hi`.                                       |
+| `mode`              | `"native"`              | Use `"codemix"` to keep English words in Latin script for `hi`, `ta`, `te`, or `auto`. |
+| `hotwords`          | `None`                  | Optional names or terms, as a list or comma-separated text; up to 500.                 |
+| `hotword_boost`     | `None`                  | Optional boost from 0 to 20, only with `hotwords`; the API default is 3.               |
+| `fallback_language` | `None`                  | Language to use when `language="auto"` is uncertain.                                   |
+| `settings`          | `None`                  | Optional `FonadaLabsSTTService.Settings` update, merged with constructor defaults.     |
+| `request_timeout`   | `30.0`                  | Total seconds allowed per HTTP request.                                                |
+| `max_retries`       | `2`                     | Retries for rate limits and transient failures.                                        |
+| `base_url`          | `https://api.fonada.ai` | API origin.                                                                            |
 
-The service calls `POST /v3/asr/transcribe` once per VAD-completed utterance.
-It retries eligible transient errors and reports other failures through
-`ErrorFrame`. Silence or noise that yields an empty transcript produces no
-transcription frame.
+The service sends a multipart `POST /v1/speech-to-text` request for each
+VAD-completed utterance. The request includes the WAV `file`,
+`model=kapture_v3_1`, `language`, and `mode`; the API key is sent as a Bearer
+token. It can also send `hotwords`, `hotword_boost`, and `fallback_language`.
+Write hot words in the expected transcript script. Code-mix is supported only
+with Hindi (`hi`), Tamil (`ta`), Telugu (`te`), or `auto`.
+
+Kapture 3.1 supports Bengali (`bn`), English (`en`), Gujarati (`gu`), Hindi
+(`hi`), Kannada (`kn`), Malayalam (`ml`), Marathi (`mr`), Odia (`or`), Punjabi
+(`pa`), Tamil (`ta`), and Telugu (`te`), plus `auto`. With auto-detection, the
+detected language is placed in the `TranscriptionFrame.language` field. The
+complete API response, including language confidence, per-chunk details,
+processing time, and credits used, is available in `TranscriptionFrame.result`.
+API response chunks are parts of a completed upload; they are not interim
+transcripts.
+
+The service retries rate limits and transient upstream errors, honoring a
+`Retry-After` header or a `retry_after_seconds` response value. Other failures
+produce an `ErrorFrame`. Silence or noise that yields an empty successful
+transcript produces no transcription frame.
 
 ## Pipeline usage
 
@@ -56930,7 +57401,7 @@ logging, and error handling, see the
 ## Compatibility
 
 The integration has been tested with Pipecat **v1.17.0 and v1.19.0** on Python
-**3.12**. It is maintained by the Fonada team, separately from Pipecat core.
+**3.12**. It is maintained by the FonadaLabs team, separately from Pipecat core.
 See the [integration README](https://github.com/hiyaa-atFonada/pipecat-fonadalabs#readme)
 for current compatibility and release information.
 
@@ -62204,6 +62675,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 | `gender_detection`    | `bool`            | `True`        | `pulse-2` only. Adds an acoustic per-utterance `gender` estimate to every final transcript. No effect on `pulse`.                                                                                                                                                                                                 |
 | `itn_normalize`       | `bool`            | `False`       | Run inverse text normalization so spoken numbers come back as digits (e.g. "twenty five" becomes "25").                                                                                                                                                                                                           |
 | `no_format_delay`     | `bool`            | `False`       | With `itn_normalize` on, emit every final as soon as it is ready instead of holding back a number still being dictated to merge it into the next final. No effect unless `itn_normalize` is `True`.                                                                                                               |
+| `external_session_id` | `str \| None`     | `None`        | Client-supplied id stored with the session, so Smallest support can find it by your id when you report an issue. Accepts letters, digits, hyphens, underscores and dots, up to 128 characters. Never echoed back and never changes the transcript.                                                                |
 
 ## Usage
 
@@ -66421,11 +66893,11 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
   setting Google documents for the model and logs what it sent:
   `thinking_budget=0` on Gemini 2.5 Flash-Lite, and a `thinking_level` on later
   models (`"low"` for Gemini 3.1 Pro, 3.7 Flash, 3.8 Flash and the Gemini 4
-  models (Argon, Carbon, Hydrogen, and Neon), which reject `"minimal"`;
-  `"minimal"` for the rest). `gemini-2.5-flash` and `gemini-2.5-pro` are served
-  by Gemini 3.5 Flash-Lite and Gemini 3.8 Flash, so they get `"minimal"` and
-  `"low"`. A model that can think but isn't listed runs at Google's default and
-  logs a warning.
+  models Argon, Carbon, Hydrogen, and Neon, which reject `"minimal"`;
+  `"minimal"` for the rest, including Gemini Helium). `gemini-2.5-flash` and
+  `gemini-2.5-pro` are served by Gemini 3.5 Flash-Lite and Gemini 3.8 Flash, so
+  they get `"minimal"` and `"low"`. A model that can think but isn't listed runs
+  at Google's default and logs a warning.
 </Note>
 
 ### GoogleThinkingConfig
@@ -68380,7 +68852,7 @@ Runs a one-off request outside the conversation, for example to describe a video
 
 ## Notes
 
-- **Realtime mode**: With `audio_input=True`, the service announces itself as a realtime service, which switches the user aggregator into realtime mode. It answers each spoken turn after any turn still running.
+- **Audio input mode**: With `audio_input=True`, the service announces itself as an audio-input service (`LLMServiceKind.AUDIO_INPUT`), not a realtime one. The user aggregator allows for the user's transcript arriving after the turn ends, and handles an `LLMMessagesAppendFrame` as in a cascade pipeline: it adds the messages to the context when the frame arrives and, with `run_llm=True`, runs the LLM at once. The service answers each spoken turn after any turn still running.
 - **Interruptions**: If the user interrupts a turn before Omni has transcribed it, the speech is answered together with the user's next utterance.
 - **Context frames**: Context frames that need an answer, such as tool results and typed user input, start a completion in both modes, so an `LLMRunFrame` greeting works either way.
 - **Reasoning content**: Reasoning is emitted as `LLMThought*Frame` objects and is not sent to TTS, as for [`NvidiaLLMService`](/api-reference/server/services/llm/nvidia#notes).
@@ -68926,7 +69398,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 The `reasoning` parameter accepts an `OpenAIResponsesReasoningConfig` object that controls reasoning behavior for reasoning-capable models (GPT-5.x series and o-series models like o3). The default model `gpt-4.1` does not support reasoning.
 
-When `reasoning` is not set, Pipecat sends each listed model the lowest effort OpenAI documents for it (`"none"` on most GPT-5.1 and later models, `"minimal"` on the original GPT-5 models, `"low"` on the o-series, `gpt-6-astra`, `gpt-6.1-sol`, the GPT-6.2 models, and the healthcare configurations of the GPT-6 models (such as `gpt-6.2-sol-healthcare`), `"medium"` on the GPT-5.2 and later `-pro` models, `"high"` on `gpt-5-pro`) and logs what it sent. A reasoning model it doesn't list runs at OpenAI's default and logs a warning.
+When `reasoning` is not set, Pipecat sends each listed model the lowest effort OpenAI documents for it (`"none"` on most GPT-5.1 and later models, `"low"` on `gpt-6-astra`, `gpt-6.1-sol`, the GPT-6.2 models, `gpt-6.3-astra`, and the healthcare configurations of the GPT-6 astra and sol models (such as `gpt-6.2-sol-healthcare`), `"medium"` on the GPT-5.2 and later `-pro` models) and logs what it sent. A reasoning model it doesn't list runs at OpenAI's default and logs a warning.
 
 Reasoning models use internal reasoning tokens before producing a response. This configuration controls how much reasoning they do and whether a human-readable summary is returned.
 
@@ -69409,11 +69881,12 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 This service adds the following to the settings of `OpenAIResponsesHttpLLMService` (see [OpenAI Responses Settings](/api-reference/server/services/llm/openai-responses#settings)). The default `model` is `"openai/gpt-5.6-luna"`.
 
-| Parameter    | Type          | Default | Description                                                                                                                                                                                                                                                                              |
-| ------------ | ------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `preset`     | `str \| None` | `None`  | Perplexity preset that sets the model, its instructions, its search budget, and how much it reasons: `"fast"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`. `model` replaces the preset's model; set `model=None` to use the preset's. At least one of `model` and `preset` must be set. |
-| `web_search` | `bool`        | `True`  | Whether to offer the `web_search` tool on every request, alongside any tools from the context. A preset searches the web whatever this is set to.                                                                                                                                        |
-| `max_steps`  | `int \| None` | `None`  | Maximum number of search and reasoning steps per response. `None` uses Perplexity's default.                                                                                                                                                                                             |
+| Parameter             | Type          | Default | Description                                                                                                                                                                                                                                                                              |
+| --------------------- | ------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `preset`              | `str \| None` | `None`  | Perplexity preset that sets the model, its instructions, its search budget, and how much it reasons: `"fast"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`. `model` replaces the preset's model; set `model=None` to use the preset's. At least one of `model` and `preset` must be set. |
+| `web_search`          | `bool`        | `True`  | Whether to offer the `web_search` tool on every request, alongside any tools from the context. A preset searches the web whatever this is set to.                                                                                                                                        |
+| `max_steps`           | `int \| None` | `None`  | Maximum number of search and reasoning steps per response. `None` uses Perplexity's default.                                                                                                                                                                                             |
+| `language_preference` | `str \| None` | `None`  | ISO 639-1 code of the language to search and answer in, such as `"es"`. `None` uses Perplexity's default.                                                                                                                                                                                |
 
 Raises `ValueError` when the constructor settings leave neither `model` nor `preset`. A runtime update that leaves neither pushes an `ErrorFrame`.
 
@@ -69771,7 +70244,7 @@ Before using Sarvam LLM services, you need:
 
 1. **Sarvam Account**: Sign up at [Sarvam](https://sarvam.ai/)
 2. **API Key**: Generate an API key from your account dashboard
-3. **Model**: The service supports `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `gemma4`, `glm5.3`, `glm5.3-flash`, `qwen38-27b`, `sarvam-105b`, and `sarvam-105b-conversations` models
+3. **Model**: The service supports `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `deepseekv4.1-flash-1214`, `gemma4`, `glm5.3`, `glm5.3-flash`, `qwen38-27b`, `sarvam-105b`, and `sarvam-105b-conversations` models
 
 ### Required Environment Variables
 
@@ -69803,25 +70276,27 @@ Before using Sarvam LLM services, you need:
 
 Runtime-configurable settings passed via the `settings` constructor argument using `SarvamLLMService.Settings(...)`. These can be updated mid-conversation with `LLMUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter                       | Type                                              | Default         | Description                                                                                                                                                                                                                                                                                                                              |
-| ------------------------------- | ------------------------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`                         | `str`                                             | `"sarvam-105b"` | Sarvam model identifier. Supported models: `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `gemma4`, `glm5.3`, `glm5.3-flash`, `qwen38-27b`, `sarvam-105b`, `sarvam-105b-conversations`. Raises `ValueError` at construction for any other model.                                                |
-| `system_instruction`            | `str`                                             | `None`          | System instruction/prompt for the model.                                                                                                                                                                                                                                                                                                 |
-| `wiki_grounding`                | `bool`                                            | `None`          | Enable or disable wiki grounding feature. Sarvam-specific parameter. `None` omits it from the request.                                                                                                                                                                                                                                   |
-| `reasoning_effort`              | `Literal["none", "low", "medium", "high", "max"]` | `None`          | Set reasoning effort level. Sarvam-specific parameter. `None` omits it from the request. `"none"` turns reasoning off on `sarvam-105b`, `gemma4`, the `deepseekv4.1-flash` models, and `qwen38-27b`; `glm5.3` and `glm5.3-flash` always reason and accept `"low"`, `"high"`, and `"max"`. See [Reasoning Defaults](#reasoning-defaults). |
-| `use_provider_thinking_default` | `bool`                                            | `False`         | When `True`, no default `reasoning_effort` is sent, so every model runs at Sarvam's default. _(Inherited from base settings.)_                                                                                                                                                                                                           |
-| `temperature`                   | `float`                                           | `NOT_GIVEN`     | Sampling temperature (0.0 to 2.0). Lower values are more focused, higher values are more creative.                                                                                                                                                                                                                                       |
-| `max_tokens`                    | `int`                                             | `NOT_GIVEN`     | Maximum tokens to generate.                                                                                                                                                                                                                                                                                                              |
-| `max_completion_tokens`         | `int`                                             | `NOT_GIVEN`     | Sent to the API as `max_tokens`. An explicit `max_tokens` takes precedence.                                                                                                                                                                                                                                                              |
-| `top_p`                         | `float`                                           | `NOT_GIVEN`     | Top-p (nucleus) sampling (0.0 to 1.0). Controls diversity of output.                                                                                                                                                                                                                                                                     |
-| `frequency_penalty`             | `float`                                           | `NOT_GIVEN`     | Penalty for frequent tokens (-2.0 to 2.0). Positive values discourage repetition.                                                                                                                                                                                                                                                        |
-| `presence_penalty`              | `float`                                           | `NOT_GIVEN`     | Penalty for new topics (-2.0 to 2.0). Positive values encourage the model to talk about new topics.                                                                                                                                                                                                                                      |
-| `seed`                          | `int`                                             | `NOT_GIVEN`     | Random seed for deterministic outputs.                                                                                                                                                                                                                                                                                                   |
-| `top_k`                         | `int`                                             | `None`          | Not sent by this service, so it has no effect.                                                                                                                                                                                                                                                                                           |
+| Parameter                       | Type                                              | Default                        | Description                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------- | ------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                         | `str`                                             | `"sarvam-105b"`                | Sarvam model identifier. Supported models: `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `deepseekv4.1-flash-1214`, `gemma4`, `glm5.3`, `glm5.3-flash`, `qwen38-27b`, `sarvam-105b`, `sarvam-105b-conversations`. Raises `ValueError` at construction for any other model.                     |
+| `system_instruction`            | `str`                                             | `None`                         | System instruction/prompt for the model.                                                                                                                                                                                                                                                                                                 |
+| `wiki_grounding`                | `bool`                                            | `None`                         | Enable or disable wiki grounding feature. Sarvam-specific parameter. `None` omits it from the request.                                                                                                                                                                                                                                   |
+| `reasoning_effort`              | `Literal["none", "low", "medium", "high", "max"]` | `None`                         | Set reasoning effort level. Sarvam-specific parameter. `None` omits it from the request. `"none"` turns reasoning off on `sarvam-105b`, `gemma4`, the `deepseekv4.1-flash` models, and `qwen38-27b`; `glm5.3` and `glm5.3-flash` always reason and accept `"low"`, `"high"`, and `"max"`. See [Reasoning Defaults](#reasoning-defaults). |
+| `use_provider_thinking_default` | `bool`                                            | `False`                        | When `True`, no default `reasoning_effort` is sent, so every model runs at Sarvam's default. _(Inherited from base settings.)_                                                                                                                                                                                                           |
+| `temperature`                   | `float`                                           | `NOT_GIVEN`                    | Sampling temperature (0.0 to 2.0). Lower values are more focused, higher values are more creative.                                                                                                                                                                                                                                       |
+| `max_tokens`                    | `int`                                             | `NOT_GIVEN`                    | Maximum tokens to generate.                                                                                                                                                                                                                                                                                                              |
+| `max_completion_tokens`         | `int`                                             | `NOT_GIVEN`                    | Sent to the API as `max_tokens`. An explicit `max_tokens` takes precedence.                                                                                                                                                                                                                                                              |
+| `top_p`                         | `float`                                           | `NOT_GIVEN`                    | Top-p (nucleus) sampling (0.0 to 1.0). Controls diversity of output.                                                                                                                                                                                                                                                                     |
+| `frequency_penalty`             | `float`                                           | `NOT_GIVEN`                    | Penalty for frequent tokens (-2.0 to 2.0). Positive values discourage repetition.                                                                                                                                                                                                                                                        |
+| `presence_penalty`              | `float`                                           | `NOT_GIVEN`                    | Penalty for new topics (-2.0 to 2.0). Positive values encourage the model to talk about new topics.                                                                                                                                                                                                                                      |
+| `seed`                          | `int`                                             | `NOT_GIVEN`                    | Random seed for deterministic outputs.                                                                                                                                                                                                                                                                                                   |
+| `top_k`                         | `int`                                             | `None`                         | Top-k sampling. Sent to Sarvam when set; `None` omits it. The `/v1` API, used by `sarvam-105b-conversations`, accepts it but does not apply it.                                                                                                                                                                                          |
+| `repetition_penalty`            | `float`                                           | `None`                         | Penalty for repeating tokens. Values above 1 discourage repetition. Sent to Sarvam when set; `None` omits it. The `/v1` API, used by `sarvam-105b-conversations`, accepts it but does not apply it.                                                                                                                                      |
+| `session_affinity`              | `str`                                             | Random ID per service instance | Value of the `x-session-affinity` header, which has Sarvam route one conversation's requests together so each turn can reuse the prompt cache. Use an opaque value with no personal data, and a fresh one per conversation. Defaults to the header in `default_headers` when that sets one. `None` turns the default off.                |
 
 ### Reasoning Defaults
 
-When `reasoning_effort` is not set, `gemma4`, `qwen38-27b`, `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, and `deepseekv4.1-flash-1017-interactive` are sent `"none"`, and `glm5.3` and `glm5.3-flash` are sent `"low"`, the lowest setting Sarvam's `/v2` API accepts for each. `sarvam-105b`, the default model, keeps Sarvam's default and reasons; set `reasoning_effort="none"` for faster replies, at some cost to tool calling in Hindi and Hinglish. No default is sent when `base_url` ends in `/v1`, which accepts only `"low"`, `"medium"`, and `"high"`, or when `use_provider_thinking_default` is `True`.
+When `reasoning_effort` is not set, `gemma4`, `qwen38-27b`, `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, and `deepseekv4.1-flash-1214` are sent `"none"`, and `glm5.3` and `glm5.3-flash` are sent `"low"`, the lowest setting Sarvam's `/v2` API accepts for each. `sarvam-105b`, the default model, keeps Sarvam's default and reasons; set `reasoning_effort="none"` for faster replies, at some cost to tool calling in Hindi and Hinglish. No default is sent when `base_url` ends in `/v1`, which accepts only `"low"`, `"medium"`, and `"high"`, or when `use_provider_thinking_default` is `True`.
 
 <Note>
   `NOT_GIVEN` values are omitted from the API request entirely, letting the
@@ -70370,6 +70845,118 @@ llm = TogetherLLMService(
 
 - Together AI hosts a wide variety of open-source models. Model identifiers use the `organization/model-name` format.
 - Together AI fully supports the OpenAI-compatible parameter set inherited from `OpenAILLMService`.
+
+# Aniwaffle Text-to-Speech
+Source: https://docs.pipecat.ai/api-reference/server/services/tts/aniwaffle.md
+
+AniwaffleTTSService streams TTS audio from Waffle models over WebSocket and supports inline emotion and delivery tags.
+
+## Overview
+
+`AniwaffleTTSService` streams speech from [Aniwaffle](https://aniwaffle.com)'s
+Waffle models over WebSocket. Waffle voices are expressive anime voices that you
+direct with inline [voice tags](https://aniwaffle.com/docs/emotion-tags), such as
+`<happy>おかえり！</happy>`. The Aniwaffle team at Narya.ai maintains the
+integration.
+
+<CardGroup cols={2}>
+  <Card
+    title="Streaming API"
+    icon="book"
+    href="https://aniwaffle.com/docs/api-tts-stream"
+  >
+    Aniwaffle's WebSocket text-to-speech reference
+  </Card>
+  <Card
+    title="Example Bot"
+    icon="github"
+    href="https://github.com/NaryaAI/pipecat-aniwaffle/blob/main/examples/foundational.py"
+  >
+    A browser voice conversation over WebRTC
+  </Card>
+</CardGroup>
+
+## Installation
+
+```bash
+uv add "pipecat-aniwaffle @ git+https://github.com/NaryaAI/pipecat-aniwaffle"
+```
+
+## Prerequisites
+
+You need an Aniwaffle account and an [API key](https://aniwaffle.com/app/keys).
+Check the [plan limits](https://aniwaffle.com/pricing) for the sample rates and
+usage terms available to your workspace.
+
+### Required Environment Variables
+
+- `ANIWAFFLE_API_KEY`: Your Aniwaffle API key
+
+## Configuration
+
+<ParamField path="api_key" type="str" required>
+  Aniwaffle API key.
+</ParamField>
+
+<ParamField path="base_url" type="str" default="wss://aniwaffle.com">
+  Aniwaffle host. It receives your API key, so use an official host.
+</ParamField>
+
+<ParamField
+  path="settings"
+  type="AniwaffleTTSService.Settings | None"
+  default="None"
+>
+  Runtime-configurable settings. See [Settings](#settings).
+</ParamField>
+
+### Settings
+
+Pass these as `AniwaffleTTSService.Settings(...)`, or update them
+mid-conversation with `TTSUpdateSettingsFrame`. A change applies from the next
+reply. See [Service Settings](/pipecat/fundamentals/service-settings) for
+details.
+
+| Setting    | Type                      | Default                | Description                                                           |
+| ---------- | ------------------------- | ---------------------- | --------------------------------------------------------------------- |
+| `voice`    | `str`                     | `"builtin_voice_051"`  | Voice ID from `GET /v1/voices`. The default voice is Maki.            |
+| `model`    | `str`                     | `"waffle:0.1-preview"` | Model ID from `GET /v1/models`. The default model is Waffle Mono.     |
+| `language` | `Language \| str \| None` | `None`                 | Guides Pipecat's sentence splitting only. It isn't sent to Aniwaffle. |
+
+## Usage
+
+Place the service between the LLM and the transport output:
+
+```python
+import os
+
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat_aniwaffle import AniwaffleTTSService
+
+tts = AniwaffleTTSService(
+    api_key=os.getenv("ANIWAFFLE_API_KEY"),
+    settings=AniwaffleTTSService.Settings(voice="builtin_voice_051"),
+)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+## Compatibility
+
+Requires Python 3.11 or later and `pipecat-ai>=1.18.0,<2`. Last tested with
+Pipecat 1.19.0. See the
+[README](https://github.com/NaryaAI/pipecat-aniwaffle#readme) for models, tags,
+stereo output, and text limits.
 
 # AssemblyAI Text-to-Speech
 Source: https://docs.pipecat.ai/api-reference/server/services/tts/assemblyai.md
@@ -74146,8 +74733,8 @@ Built and verified against Pipecat v1.7.0+. Check the [source
 repository](https://github.com/Floe-Labs/pipecat-floe) for the latest tested
 version and changelog.
 
-# Fonada Text-to-Speech
-Source: https://docs.pipecat.ai/api-reference/server/services/tts/fonada.md
+# FonadaLabs Text-to-Speech
+Source: https://docs.pipecat.ai/api-reference/server/services/tts/fonadalabs.md
 
 Stream Klone v3 Flash speech from FonadaLabs into a Pipecat pipeline.
 
@@ -74155,26 +74742,31 @@ Stream Klone v3 Flash speech from FonadaLabs into a Pipecat pipeline.
 
 `FonadaLabsTTSService` uses [FonadaLabs](https://fonada.ai/) Klone v3 Flash to
 synthesize speech for Pipecat. It sends text to the FonadaLabs chunked HTTP
-streaming endpoint and forwards 24 kHz mono PCM audio frames to the pipeline as
-they arrive. This is streamed audio output, so playback can start before the
-whole utterance is generated.
+streaming endpoint and forwards 16-bit, 24 kHz mono PCM audio frames to the
+pipeline as they arrive. Playback can start before the whole utterance is
+generated. FonadaLabs also offers one-shot generation and a TTS WebSocket API;
+this Pipecat service uses the chunked HTTP stream.
 
 The same community package also provides
-[Fonada speech-to-text](/api-reference/server/services/stt/fonada).
+[FonadaLabs speech-to-text](/api-reference/server/services/stt/fonadalabs).
 
 ## Installation
 
-Install the Fonada-maintained community package from its
-[source repository](https://github.com/hiyaa-atFonada/pipecat-fonadalabs):
+Install version 0.2.0 of the FonadaLabs-maintained community package from
+[PyPI](https://pypi.org/project/pipecat-fonadalabs/):
 
 ```bash
-uv add "pipecat-fonadalabs @ git+https://github.com/hiyaa-atFonada/pipecat-fonadalabs.git"
+uv add pipecat-fonadalabs
 ```
+
+For the source code and examples, see the
+[GitHub repository](https://github.com/hiyaa-atFonada/pipecat-fonadalabs).
 
 ## Prerequisites
 
 Create a FonadaLabs API key and set `FONADALABS_API_KEY` on your application
-server. Choose a catalog voice and set its share ID as `FONADALABS_VOICE_ID`, or
+server. Choose a catalog voice and set its eight-character share ID as
+`FONADALABS_VOICE_ID`, or
 pass it as `voice_id=`. You can use
 [`fetch_catalog()`](https://github.com/hiyaa-atFonada/pipecat-fonadalabs#choosing-a-language-and-voice)
 to list available voices and languages. The service sends the API key as a Bearer
@@ -74194,9 +74786,21 @@ token; do not expose it to a browser client.
 
 The model is fixed to `klone_v3_flash`. Runtime settings include `voice`,
 `language`, `speed` (0.25–4.0), and `instruct` (a style instruction). The service
-calls `POST /v1/text-to-speech/stream` with multipart form fields and requests
-raw PCM output. It reports failures as non-fatal `ErrorFrame` objects and does
-not retry after audio has started.
+calls `POST /v1/text-to-speech/stream` with Bearer authentication and multipart
+form fields. It sends `voice_id` as `share_id`, the text language as a base code
+such as `hi`, `model=klone_v3_flash`, and `output_audio_codec=pcm`. The API
+requires a language; this service defaults to English if none is provided.
+
+Klone v3 Flash supports Bengali (`bn`), English (`en`), Gujarati (`gu`), Hindi
+(`hi`), Kannada (`kn`), Malayalam (`ml`), Marathi (`mr`), Odia (`or`), Punjabi
+(`pa`), Tamil (`ta`), Telugu (`te`), and Urdu (`ur`). Choose a voice that supports
+your language. This service uses catalog share IDs; the API's reference-audio
+upload and URL voice sources are not exposed here.
+
+The service retries rate limits and transient upstream failures before audio
+starts, honoring a `Retry-After` header or a `retry_after_seconds` response
+value. It does not retry exhausted credits or a stream after audio has started.
+Failures are sent to the pipeline as non-fatal `ErrorFrame` objects.
 
 ## Pipeline usage
 
@@ -74217,13 +74821,13 @@ tts = FonadaLabsTTSService(
 pipeline = Pipeline([transport.input(), stt, user_aggregator, llm, tts, transport.output()])
 ```
 
-For a runnable voice-agent pipeline using both Fonada services, see the
+For a runnable voice-agent pipeline using both FonadaLabs services, see the
 [voice-agent example](https://github.com/hiyaa-atFonada/pipecat-fonadalabs/tree/main/examples/voice-agent).
 
 ## Compatibility
 
 The integration has been tested with Pipecat **v1.17.0 and v1.19.0** on Python
-**3.12**. It is maintained by the Fonada team, separately from Pipecat core.
+**3.12**. It is maintained by the FonadaLabs team, separately from Pipecat core.
 See the [integration README](https://github.com/hiyaa-atFonada/pipecat-fonadalabs#readme)
 for current compatibility and release information.
 
@@ -75251,7 +75855,7 @@ tts = GeminiTTSService(
 - **Gemini TTS backends**: `GeminiTTSService` supports two backends:
   - **GenAI backend** (google-genai): Simpler authentication with API key. Automatically selected when `api_key` is provided. Does not support `multi_speaker`. The `prompt` setting is supported by Gemini 3.8 TTS models (sent as `speech_metadata.style`); older models ignore it with a warning.
   - **Google Cloud backend**: Uses service account credentials. Supports `prompt` for style instructions and `multi_speaker` for multi-voice conversations.
-- **Gemini TTS model names**: Model names differ by backend. Cloud Text-to-Speech accepts `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-tts`, `gemini-2.5-flash-lite-preview-tts`, and `gemini-2.5-pro-tts`. The Gemini API accepts `gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts`; it shuts `gemini-3.1-flash-tts-preview` down on December 18, 2026.
+- **Gemini TTS model names**: Model names differ by backend. Cloud Text-to-Speech accepts `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-tts`, `gemini-2.5-flash-lite-preview-tts`, and `gemini-2.5-pro-tts`. The Gemini API accepts `gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts`; it shuts `gemini-3.1-flash-tts-preview` down on January 30, 2027.
 - **Gemini 3.8 TTS models**: Gemini 3.8 TTS models (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`) treat the input text as a verbatim transcript. Momentary vocal events use angle-bracket tags inline (e.g., `<laugh>`, `<sigh>`, `<short pause>`), while sustained delivery style belongs in the `prompt` setting. Older Gemini models use square-bracket tags (e.g., `[sigh]`, `[whispering]`) in the text instead. Requires google-genai >= 2.25.0.
 - **Backend selection**: Pass `api_key` to use the GenAI backend, or `credentials`/`credentials_path` for Google Cloud. Use `use_genai=True` to force the GenAI backend explicitly.
 - **Gemini multi-speaker**: Use `multi_speaker=True` with `speaker_configs` to generate conversations between multiple voices (Google Cloud backend only). Markup text with speaker aliases to control which voice speaks.
@@ -77396,12 +78000,13 @@ Before using `MistralTTSService`, you need:
 
 Runtime-configurable settings passed via the `settings` constructor argument using `MistralTTSService.Settings(...)`. These can be updated mid-conversation with `TTSUpdateSettingsFrame`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter      | Type              | Default                   | Description                                                                                                                               |
-| -------------- | ----------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`        | `str`             | `"voxtral-mini-tts-2603"` | Mistral TTS model to use. _(Inherited.)_                                                                                                  |
-| `voice`        | `str`             | `None`                    | Voice identifier. _(Inherited.)_                                                                                                          |
-| `language`     | `Language \| str` | `None`                    | Language used to split text into sentences; not sent to Mistral. _(Inherited.)_                                                           |
-| `watermarking` | `bool \| None`    | `None`                    | Whether Mistral marks the generated audio with its audio watermark. When `None`, the parameter is not sent and Mistral's default applies. |
+| Parameter      | Type              | Default                   | Description                                                                                                                                                                                       |
+| -------------- | ----------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`        | `str`             | `"voxtral-mini-tts-2603"` | Mistral TTS model to use. _(Inherited.)_                                                                                                                                                          |
+| `voice`        | `str`             | `None`                    | Voice identifier. _(Inherited.)_                                                                                                                                                                  |
+| `language`     | `Language \| str` | `None`                    | Language used to split text into sentences; not sent to Mistral. _(Inherited.)_                                                                                                                   |
+| `watermarking` | `bool \| None`    | `None`                    | Whether Mistral marks the generated audio with its audio watermark. When `None`, the parameter is not sent and Mistral's default applies.                                                         |
+| `voice_locale` | `str \| None`     | `None`                    | Language or accent a custom professional voice is localized to, such as `fr` or `en_gb`. A voice with no localization for it speaks with its own profile. When `None`, the parameter is not sent. |
 
 ## Available Voices
 
@@ -81256,6 +81861,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 | `date_format`                   | `str`             | `None`               | Order to read all-numeric dates in, independent of the voice: `"EU"` reads `05/03/2024` day-first, `"US"` month-first. When `None`, the API default (`"US"`) applies.                                                                                                                                                                                                          |
 | `number_pronunciation_language` | `Language \| str` | `None`               | Language used to read numerals, currency, times, and dates, independent of the synthesis `language`. When `None`, they are read in the synthesis language.                                                                                                                                                                                                                     |
 | `complete_backoff_ms`           | `float`           | `None`               | How long, in milliseconds (0–10000), the server waits after the last audio chunk before sending the `complete` status that ends the generation and the service's TTS metrics. When `None`, the API default (4000 ms) applies.                                                                                                                                                  |
+| `pronunciation_dicts`           | `list[str]`       | `None`               | IDs of the Waves pronunciation dictionaries to apply to the text, as returned by `POST /waves/v1/pronunciation-dicts`. Each dictionary sets how specific words (names, brands, acronyms) are said. When `None`, no dictionary is applied.                                                                                                                                      |
 
 ## Usage
 
@@ -83785,7 +84391,7 @@ maintained by Voicemaker.
 uv add pipecat-voicemaker
 ```
 
-Requires Python 3.11 or later. Last tested with Pipecat 1.18.0 on Python 3.12 and 3.14.
+Requires Python 3.11 or later. Last tested with Pipecat 1.19.0 on Python 3.12.
 
 ## Prerequisites
 
@@ -83809,15 +84415,15 @@ Requires Python 3.11 or later. Last tested with Pipecat 1.18.0 on Python 3.12 an
 Pass these as `VoicemakerHttpTTSService.Settings(...)`, or inside a
 `TTSUpdateSettingsFrame(delta=...)` to change them during a call.
 
-| Setting     | Default      | Description                                                                              |
-| ----------- | ------------ | ---------------------------------------------------------------------------------------- |
-| `voice`     | `"ai3-Jony"` | Voicemaker `VoiceId`, including voice clone IDs                                          |
-| `language`  | `"en-US"`    | The voice's language code, or `"multi-lang"` for Pro multilingual voices                 |
-| `model`     | `None`       | ProPlus engine: `"turbo"`, `"highres"`, `"expressive"` or `"expressive-v2"`              |
-| `speed`     | `0`          | Speaking speed, `-100` to `100`                                                          |
-| `volume`    | `0`          | Volume, `-20` to `20`                                                                    |
-| `pitch`     | `0`          | Pitch, `-100` to `100`                                                                   |
-| `stability` | `None`       | ProPlus and custom Pro voices, `0` to `100`. Also `similarity`, `style`, `speaker_boost` |
+| Setting     | Default      | Description                                                                                                                                                                                        |
+| ----------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `voice`     | `"ai3-Jony"` | Voicemaker `VoiceId`, including voice clone IDs                                                                                                                                                    |
+| `language`  | `None`       | Language the voice speaks, such as `"fr-FR"`. With `None`, the voice uses its own language or detects it from the text. See [Language](https://github.com/sujitjadhav/pipecat-voicemaker#language) |
+| `model`     | `None`       | Model, for voices that have more than one, such as `"turbo"` for ProPlus. With `None`, the voice's default applies. See [Models](https://github.com/sujitjadhav/pipecat-voicemaker#models)         |
+| `speed`     | `0`          | Speaking speed, `-100` to `100`                                                                                                                                                                    |
+| `volume`    | `0`          | Volume, `-20` to `20`                                                                                                                                                                              |
+| `pitch`     | `0`          | Pitch, `-100` to `100`                                                                                                                                                                             |
+| `stability` | `None`       | ProPlus and custom Pro voices, `0` to `100`. Also `similarity`, `style`, `speaker_boost`                                                                                                           |
 
 `engine`, `effect`, `master_settings`, `accent_code` and `normalization` are also available; see the
 [README](https://github.com/sujitjadhav/pipecat-voicemaker#settings).
@@ -83837,7 +84443,6 @@ async with aiohttp.ClientSession() as session:
         aiohttp_session=session,
         settings=VoicemakerHttpTTSService.Settings(
             voice="proplus-Richard",
-            language="en-US",
             model="turbo",
         ),
     )
@@ -87008,6 +87613,14 @@ The `text_generation_config` field in `SessionProperties` accepts a `TextGenerat
 | `repetition_penalty` | `float`           | `None`  | Repetition penalty.                                       |
 | `stop_sequences`     | `list[str]`       | `None`  | Strings that end generation when the model produces them. |
 | `seed`               | `int`             | `None`  | Seed for sampling, for runs that should repeat.           |
+| `logit_bias`         | `list[LogitBias]` | `None`  | Per-token likelihood adjustments.                         |
+
+**LogitBias** (`text_generation_config.logit_bias` items):
+
+| Parameter    | Type    | Default    | Description                                                                                       |
+| ------------ | ------- | ---------- | ------------------------------------------------------------------------------------------------- |
+| `token_id`   | `str`   | (required) | The token the adjustment applies to, as a string.                                                 |
+| `bias_value` | `float` | (required) | How much to shift the token's likelihood, negative to discourage it and positive to encourage it. |
 
 **ReasoningConfig** (`text_generation_config.reasoning`):
 
@@ -87571,19 +88184,20 @@ Before using GPT-Live, you need:
 
 Settings passed via the `settings` constructor argument using `OpenAILiveLLMService.Settings(...)`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter            | Type   | Default          | Description                                                                                  |
-| -------------------- | ------ | ---------------- | -------------------------------------------------------------------------------------------- |
-| `model`              | `str`  | `"gpt-live-1.1"` | GPT-Live model identifier. _(Inherited from base settings.)_                                 |
-| `system_instruction` | `str`  | `None`           | Instructions for the GPT-Live model. _(Inherited from base settings.)_                       |
-| `voice`              | `str`  | `None`           | Output voice name (for example `"marin"` or `"cedar"`). `None` leaves the choice to the API. |
-| `store`              | `bool` | `None`           | **Deprecated since 1.19.0**, removed in 2.0.0. Use the `store` constructor argument instead. |
+| Parameter            | Type   | Default          | Description                                                                                                                                                                                     |
+| -------------------- | ------ | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`              | `str`  | `"gpt-live-1.1"` | GPT-Live model identifier. _(Inherited from base settings.)_                                                                                                                                    |
+| `system_instruction` | `str`  | `None`           | Instructions for the GPT-Live model. _(Inherited from base settings.)_                                                                                                                          |
+| `voice`              | `str`  | `None`           | Output voice name (for example `"marin"` or `"cedar"`). `None` leaves the choice to the API.                                                                                                    |
+| `speech_eagerness`   | `str`  | `None`           | How readily the model starts speaking during a pause: `"low"` gives the user more time to continue, `"high"` replies sooner. `None` leaves the choice to the API, which defaults to `"medium"`. |
+| `store`              | `bool` | `None`           | **Deprecated since 1.19.0**, removed in 2.0.0. Use the `store` constructor argument instead.                                                                                                    |
 
 <Note>
   `None` values are omitted, letting the service use its own defaults. The API
-  fixes `model`, `voice` and `system_instruction` when the session starts, so a
-  change sent with `LLMUpdateSettingsFrame` is stored, logged as unsupported for
-  the session in progress, and applied to the next session started by
-  `reset_conversation()`.
+  fixes `model`, `voice`, `speech_eagerness` and `system_instruction` when the
+  session starts, so a change sent with `LLMUpdateSettingsFrame` is stored,
+  logged as unsupported for the session in progress, and applied to the next
+  session started by `reset_conversation()`.
 </Note>
 
 ### ResponsesDelegation
@@ -88766,26 +89380,26 @@ from pipecat.services.soniox.omnio.llm import SonioxOmnioLLMService
 
 Passed via the `settings` constructor argument using `SonioxOmnioLLMService.Settings(...)`. The service sends every setting once, when the interaction starts, so changing one afterwards has no effect. Unset fields use Soniox's defaults, except `model` and `voice`.
 
-| Parameter                 | Type                     | Default              | Description                                                                                                                                      |
-| ------------------------- | ------------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `model`                   | `str`                    | `"omnio-v1-preview"` | Model identifier. _(Inherited from base settings.)_                                                                                              |
-| `system_instruction`      | `str`                    | `None`               | System instruction. _(Inherited from base settings.)_                                                                                            |
-| `voice`                   | `str`                    | `"Emma"`             | Voice Omnio speaks with.                                                                                                                         |
-| `speed`                   | `float`                  | `None`               | Speech rate, 0.7 to 1.3.                                                                                                                         |
-| `language_hints`          | `list[Language]`         | `None`               | Languages the user is expected to speak.                                                                                                         |
-| `initial_language`        | `Language`               | `None`               | Language Omnio starts in.                                                                                                                        |
-| `single_language`         | `bool`                   | `None`               | Whether to keep the whole interaction in one language.                                                                                           |
-| `timezone`                | `str`                    | `None`               | IANA time zone of the user.                                                                                                                      |
-| `recognition_context`     | `dict[str, Any]`         | `None`               | Domain, names, and terms the user may say.                                                                                                       |
-| `voice_isolation_enabled` | `bool`                   | `None`               | Whether to hear only the user.                                                                                                                   |
-| `opening`                 | `dict[str, Any]`         | `None`               | Who speaks first: `{"mode": "user" \| "agent", "text": ...}`. When unset, a trailing `developer` message in the context makes Omnio speak first. |
-| `typing_enabled`          | `bool`                   | `None`               | Whether typed user text is accepted. Required for `InputTextRawFrame` and for appended `user` messages.                                          |
-| `user_events_enabled`     | `bool`                   | `None`               | Whether events with `source="user"` are accepted.                                                                                                |
-| `system_events_enabled`   | `bool`                   | `None`               | Whether events with `source="system"` are accepted. Required for appended `system` and `developer` messages.                                     |
-| `max_duration_ms`         | `int`                    | `None`               | Longest time the interaction can stay connected.                                                                                                 |
-| `client_reference_id`     | `str`                    | `None`               | Identifier you choose for the interaction.                                                                                                       |
-| `initial_state`           | `dict[str, str \| None]` | `None`               | Application state as the interaction starts, by state name.                                                                                      |
-| `tool_timeout_secs`       | `int`                    | `None`               | How long Omnio waits for each function tool's result.                                                                                            |
+| Parameter                 | Type                     | Default      | Description                                                                                                                                      |
+| ------------------------- | ------------------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `model`                   | `str`                    | `"omnio-v1"` | Model identifier. _(Inherited from base settings.)_                                                                                              |
+| `system_instruction`      | `str`                    | `None`       | System instruction. _(Inherited from base settings.)_                                                                                            |
+| `voice`                   | `str`                    | `"Emma"`     | Voice Omnio speaks with.                                                                                                                         |
+| `speed`                   | `float`                  | `None`       | Speech rate, 0.7 to 1.3.                                                                                                                         |
+| `language_hints`          | `list[Language]`         | `None`       | Languages the user is expected to speak.                                                                                                         |
+| `initial_language`        | `Language`               | `None`       | Language Omnio starts in.                                                                                                                        |
+| `single_language`         | `bool`                   | `None`       | Whether to keep the whole interaction in one language.                                                                                           |
+| `timezone`                | `str`                    | `None`       | IANA time zone of the user.                                                                                                                      |
+| `recognition_context`     | `dict[str, Any]`         | `None`       | Domain, names, and terms the user may say.                                                                                                       |
+| `voice_isolation_enabled` | `bool`                   | `None`       | Whether to hear only the user.                                                                                                                   |
+| `opening`                 | `dict[str, Any]`         | `None`       | Who speaks first: `{"mode": "user" \| "agent", "text": ...}`. When unset, a trailing `developer` message in the context makes Omnio speak first. |
+| `typing_enabled`          | `bool`                   | `None`       | Whether typed user text is accepted. Required for `InputTextRawFrame` and for appended `user` messages.                                          |
+| `user_events_enabled`     | `bool`                   | `None`       | Whether events with `source="user"` are accepted.                                                                                                |
+| `system_events_enabled`   | `bool`                   | `None`       | Whether events with `source="system"` are accepted. Required for appended `system` and `developer` messages.                                     |
+| `max_duration_ms`         | `int`                    | `None`       | Longest time the interaction can stay connected.                                                                                                 |
+| `client_reference_id`     | `str`                    | `None`       | Identifier you choose for the interaction.                                                                                                       |
+| `initial_state`           | `dict[str, str \| None]` | `None`       | Application state as the interaction starts, by state name.                                                                                      |
+| `tool_timeout_secs`       | `int`                    | `None`       | How long Omnio waits for each function tool's result.                                                                                            |
 
 The sampling settings inherited from the base LLM settings (`temperature`, `max_tokens`, and the like) don't apply to Omnio.
 
@@ -90504,13 +91118,13 @@ Before using Google image generation services, you need:
 
 Runtime-configurable settings passed via the `settings` constructor argument using `GoogleImageGenService.Settings(...)`. See [Service Settings](/pipecat/fundamentals/service-settings) for details.
 
-| Parameter          | Type          | Default                    | Description                                                                                                                                     |
-| ------------------ | ------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`            | `str`         | `"gemini-3.1-flash-image"` | Gemini image model identifier. _(Inherited from base settings.)_                                                                                |
-| `number_of_images` | `int`         | `1`                        | Number of images to generate per prompt (1-8). Each image is a separate request.                                                                |
-| `aspect_ratio`     | `str \| None` | `"1:1"`                    | Aspect ratio of generated images, such as `"1:1"` or `"16:9"`. `None` leaves the model's own default in place.                                  |
-| `image_size`       | `str \| None` | `None`                     | Resolution of generated images, one of `"1K"`, `"2K"` or `"4K"`. `None` leaves the model's own default in place. Supported sizes vary by model. |
-| `negative_prompt`  | `str \| None` | `None`                     | _Deprecated since 1.13.0, removed in 2.0.0._ No replacement. Gemini image models do not accept a negative prompt, so the value is ignored.      |
+| Parameter          | Type          | Default                  | Description                                                                                                                                             |
+| ------------------ | ------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`            | `str`         | `"gemini-nano-banana-3"` | Gemini image model identifier. _(Inherited from base settings.)_                                                                                        |
+| `number_of_images` | `int`         | `1`                      | Number of images to generate per prompt (1-8). Each image is a separate request.                                                                        |
+| `aspect_ratio`     | `str \| None` | `"1:1"`                  | Aspect ratio of generated images, such as `"1:1"` or `"16:9"`. `None` leaves the model's own default in place.                                          |
+| `image_size`       | `str \| None` | `None`                   | Resolution of generated images, one of `"1K"`, `"2K"`, `"4K"` or `"8K"`. `None` leaves the model's own default in place. Supported sizes vary by model. |
+| `negative_prompt`  | `str \| None` | `None`                   | _Deprecated since 1.13.0, removed in 2.0.0._ No replacement. Gemini image models do not accept a negative prompt, so the value is ignored.              |
 
 ## Usage
 
@@ -90532,7 +91146,7 @@ image_gen = GoogleImageGenService(
 image_gen = GoogleImageGenService(
     api_key=os.getenv("GOOGLE_API_KEY"),
     settings=GoogleImageGenService.Settings(
-        model="gemini-3.1-flash-image",
+        model="gemini-nano-banana-3",
         number_of_images=2,
         aspect_ratio="16:9",
     ),
@@ -90767,7 +91381,7 @@ Runtime-configurable settings passed via the `settings` constructor argument usi
 
 | Parameter    | Type          | Default                 | Description                                                                                                                                                                                                                                                                         |
 | ------------ | ------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`      | `str`         | `"gpt-image-2.5-flare"` | Image generation model identifier. _(Inherited from base settings.)_                                                                                                                                                                                                                |
+| `model`      | `str`         | `"gpt-image-2.6-flare"` | Image generation model identifier. _(Inherited from base settings.)_                                                                                                                                                                                                                |
 | `image_size` | `str \| None` | `None`                  | Target size for generated images.                                                                                                                                                                                                                                                   |
 | `quality`    | `str \| None` | `None`                  | Rendering quality. Accepts the tiers the chosen model supports (`low`, `medium`, `high`, and `xhigh`/`max` on the GPT Image 2.5 models). Lower tiers generate faster at the cost of detail. `None` lets OpenAI pick the quality for the model.                                      |
 | `moderation` | `str \| None` | `None`                  | Content-moderation level OpenAI applies to generated images: `"low"` for less restrictive filtering, or `"auto"`. `None` leaves OpenAI's default in place.                                                                                                                          |
@@ -96764,8 +97378,8 @@ AICFilter enhances user speech with the ai-coustics SDK, reducing background noi
 To use AIC, you need a license key. Get started at [ai-coustics.com](https://docs.ai-coustics.com/tutorials/pipecat-quickstart).
 
 <Note>
-  This documentation covers **aic-sdk v3.x**. If you're using aic-sdk v2.x or
-  v1.x, please see the [Migration Guide](#migration-guides) section below for
+  This documentation covers **aic-sdk v4.x**. If you're using aic-sdk v3.x, v2.x
+  or v1.x, please see the [Migration Guide](#migration-guides) section below for
   upgrading instructions.
 </Note>
 
@@ -96833,7 +97447,7 @@ await worker.queue_frame(FilterEnableFrame(True))
 aic_filter.set_pre_process_tap(tap)
 ```
 
-Sets a callable that receives the input audio before enhancement, or removes it when `tap` is `None`. The filter calls `tap(block, sample_rate)` with each float32 block, normalized to `-1.0` to `1.0`, and writes each new block into the same buffer, so the tap must copy any data it keeps. The tap gets no audio when the enhancement processor fails to initialize. The filter does not remove the tap when it stops; the caller that sets it must also remove it. [`AICTytoObserver`](/api-reference/server/utilities/observers/aic-tyto-observer) uses this tap when given the filter as `audio_filter`.
+Sets a callable that receives the input audio before enhancement, or removes it when `tap` is `None`. The filter calls `tap(block, sample_rate)` with each float32 block, normalized to `-1.0` to `1.0`, and can write a later block into the same buffer, so the tap must copy any data it keeps. The tap gets no audio when the enhancement processor fails to initialize. The filter does not remove the tap when it stops; the caller that sets it must also remove it. [`AICTytoObserver`](/api-reference/server/utilities/observers/aic-tyto-observer) uses this tap when given the filter as `audio_filter`.
 
 ## Usage Examples
 
@@ -96994,6 +97608,11 @@ The AIC filter enhances audio before it reaches the VAD and STT stages, improvin
 
 ## Migration Guides
 
+### Migrating from v3 to v4
+
+1. Update Pipecat to the latest version (aic-sdk v4.0 is included automatically).
+2. If you pass `model_path`, download the model again: aic-sdk 4.0 loads model files of version 9, and a model file downloaded for aic-sdk 3.4 does not load.
+
 ### Migrating from v2 to v3
 
 <Note>
@@ -97046,7 +97665,7 @@ The AIC filter enhances audio before it reaches the VAD and STT stages, improvin
 
 - Requires ai-coustics license key (get one at [developers.ai-coustics.io](https://developers.ai-coustics.io))
 - **Environment variable**: Use `AIC_SDK_LICENSE` (not `AIC_LICENSE_KEY`) for authentication
-- **aic-sdk 3.x required**: Version 3.4+ is included in `pipecat-ai[aic]`
+- **aic-sdk 4.x required**: Version 4.0 is included in `pipecat-ai[aic]`. It loads model files of version 9; a model file downloaded for aic-sdk 3.4 does not load, so download it again if you pass `model_path`
 - Models are automatically downloaded and cached on first use
 - Supports real-time audio processing with low latency
 - Handles PCM_16 audio format (int16 samples)
@@ -97805,6 +98424,137 @@ params = DailyParams(
 )
 ```
 
+# packethush Audio Filter
+Source: https://docs.pipecat.ai/api-reference/server/services/audio-filters/packethush.md
+
+Keeps the caller's voice and removes other voices and noise before VAD and speech-to-text, on the CPU
+
+## Overview
+
+`PacketHushFilter` is a `BaseAudioFilter` implementation backed by the
+[packethush](https://packethush.ai) SDK. You attach it to a transport's
+`audio_in_filter`, and it keeps the caller's voice and removes other voices and
+noise, so VAD and your STT service only hear the caller. It is made for phone
+calls at 8 and 16 kHz and runs on the CPU, inside your bot's process.
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/packethush-ai/pipecat-packethush"
+  >
+    Code, examples, tests and changelog
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="box"
+    href="https://pypi.org/project/pipecat-packethush/"
+  >
+    The `pipecat-packethush` package on PyPI
+  </Card>
+  <Card title="Listen" icon="play" href="https://packethush.ai/hear">
+    Test calls before and after, in the browser
+  </Card>
+  <Card
+    title="Benchmarks"
+    icon="chart-simple"
+    href="https://packethush.ai/benchmarks"
+  >
+    Word error rate and CPU use, and how they were measured
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-packethush
+```
+
+The filter needs the packethush SDK, a commercial package that is not on PyPI.
+It comes with the [free trial](https://packethush.ai/access):
+
+```bash
+uv pip install packethush-<version>-py3-none-<platform>.whl
+```
+
+## Prerequisites
+
+- **A license key and a model file**, from the
+  [free trial](https://packethush.ai/access) or a paid plan.
+- **CPU.** Linux (x86-64 or ARM64) or macOS (Apple silicon). No GPU.
+
+Set these environment variables:
+
+```bash
+export PACKETHUSH_LICENSE_KEY=...
+export PACKETHUSH_MODEL=/path/to/model.phe
+```
+
+## Configuration
+
+<ParamField path="engine" type="packethush.Engine | None" default="None">
+  The engine that runs the model. By default all filters in a process share one,
+  made from the environment variables above.
+</ParamField>
+
+<ParamField path="enabled" type="bool" default="True">
+  Whether to clean the audio from the start of the call.
+</ParamField>
+
+## Usage
+
+Create one filter per call and pass it to your transport as `audio_in_filter`:
+
+```python
+from pipecat.transports.base_transport import TransportParams
+from pipecat_packethush import PacketHushFilter
+
+transport_params = TransportParams(
+    audio_in_enabled=True,
+    audio_out_enabled=True,
+    audio_in_filter=PacketHushFilter(),
+)
+```
+
+A complete voice agent is in
+[examples/voice_agent.py](https://github.com/packethush-ai/pipecat-packethush/blob/main/examples/voice_agent.py).
+
+## Input Frames
+
+<ParamField path="FilterEnableFrame" type="Frame">
+  Control frame to toggle cleaning on and off at runtime. Queue the frame into the pipeline to toggle the filter used as `audio_in_filter`:
+
+```python
+from pipecat.frames.frames import FilterEnableFrame
+
+# Audio passes through unchanged
+await worker.queue_frame(FilterEnableFrame(enable=False))
+
+# Clean again
+await worker.queue_frame(FilterEnableFrame(enable=True))
+```
+
+</ParamField>
+
+## Audio Requirements
+
+- Input is 16-bit mono PCM at the transport's sample rate.
+- 8000 and 16000 Hz are cleaned as they are, and every chunk keeps its length.
+  Other rates are resampled to 16000 Hz and back.
+- The filter adds 12 ms of delay at 8000 Hz and 16 ms at 16000 Hz when audio
+  arrives in whole 20 ms frames. Other chunk sizes add 20 ms.
+- Audio is never dropped. While the license activates, above the licensed number
+  of calls, or after an error, it passes through unchanged and the reason is
+  logged.
+
+## Compatibility
+
+Tested with Pipecat 1.19.0 and 1.15.0, and packethush 0.6.5. See the
+[changelog](https://github.com/packethush-ai/pipecat-packethush/blob/main/CHANGELOG.md)
+for the latest tested version.
+
 # pipecat-effects
 Source: https://docs.pipecat.ai/api-reference/server/services/audio-filters/pipecat-effects.md
 
@@ -98369,7 +99119,7 @@ The analyzer can work with or without the AIC enhancement filter, providing flex
 
 - Requires ai-coustics license key (get one at [developers.ai-coustics.io](https://developers.ai-coustics.io))
 - **Environment variable**: Use `AIC_SDK_LICENSE` for authentication
-- **aic-sdk 3.x required**: Version 3.4+ is included in `pipecat-ai[aic]`
+- **aic-sdk 4.x required**: Version 4.0 is included in `pipecat-ai[aic]`. It loads model files of version 9; a model file downloaded for aic-sdk 3.4 does not load, so download it again if you pass `model_path`
 - Default model is `vad-ms-2.1-xxs-16khz`, optimized for 16kHz audio
 - **Model compatibility**: The old default `quail-vad-2.0-xxs-16khz` does not work with aic-sdk 3.0; use models from [artifacts.ai-coustics.io](https://artifacts.ai-coustics.io/)
 - Model is downloaded and cached on first use
@@ -102436,21 +103186,21 @@ Requires Python 3.12 or later.
 
 ## Prerequisites
 
-- A Behavioral Signals account, with a client ID (CID) and an API key from the [Behavioral Signals portal](https://portal.behavioralsignals.com/).
-- Set them as environment variables, or pass them to the service:
+- A Behavioral Signals account, with an API key from the [Behavioral Signals portal](https://portal.behavioralsignals.com/).
+- Set it as an environment variable, or pass it to the service as `api_key`:
 
 ```bash
-export BEHAVIORALSIGNALS_CID=...
 export BEHAVIORALSIGNALS_API_KEY=...
 ```
 
-The service streams all of the user's input audio for the whole call, and streaming is billed by the minute. Behavioral Signals saves a stream's results, which can be fetched later: tell your users, and check that this fits your privacy terms (see [Your users' audio](https://github.com/BehavioralSignalTechnologies/pipecat-behavioralsignals#your-users-audio)).
+The service streams all of the user's input audio for the whole call, and streaming is billed by the minute. The Behavioral Signals API saves a stream's results for accounts created before 17 December 2026, and not for newer accounts (see [Choose what we keep](https://docs.behavioralsignals.com/docs/delete-a-process#choose-what-we-keep)). Tell your users, and check that this fits your privacy terms.
 
 ## Configuration
 
 <ParamField path="cid" type="str | None" default="None">
-  Your Behavioral Signals client ID. `None` uses the `BEHAVIORALSIGNALS_CID`
-  environment variable.
+  Your Behavioral Signals client ID. Optional, and not needed: without it, the
+  API takes the client from your API key. `None` uses the
+  `BEHAVIORALSIGNALS_CID` environment variable, if it is set.
 </ParamField>
 
 <ParamField path="api_key" type="str | None" default="None">
@@ -102496,7 +103246,7 @@ The signals are `voice_emotion`, `strength`, `positivity`, `speaking_rate`, `hes
 
 ## Compatibility
 
-Tested with Pipecat v1.17.0. Each release supports one Pipecat minor version; see the [changelog](https://github.com/BehavioralSignalTechnologies/pipecat-behavioralsignals/blob/main/CHANGELOG.md) for the version each release requires.
+Tested with Pipecat v1.18.0. Each release supports one Pipecat minor version; see the [changelog](https://github.com/BehavioralSignalTechnologies/pipecat-behavioralsignals/blob/main/CHANGELOG.md) for the version each release requires.
 
 # DuplexTurn
 Source: https://docs.pipecat.ai/api-reference/server/extensions/duplexturn.md
@@ -108635,7 +109385,7 @@ The runner resolves the account from three sources, in this order; the first tha
 
 #### The Daily SIP-trunk webhook
 
-With `-t sip`, the runner also serves `POST /daily-sip-trunk-webhook`, a local stand-in for Pipecat Cloud's handler of Daily SIP-trunk notifications. The route starts a bot on the notification's per-call `sip_client` account and answers at once. The config-time `sip_trunk.test` probe is acknowledged without starting anything, and a notification without a usable `sip_client` is refused with HTTP 400. The whole notification reaches the bot as `runner_args.body`. To use it, run `python bot.py -t sip`, expose the port (`ngrok http 7860`), and create the trunk with `notification.webhook_url` set to `https://<host>/daily-sip-trunk-webhook`. The trunk, its security options and the handler contract are in [Daily SIP Trunk](/pipecat/telephony/daily-sip-trunk).
+With `-t sip`, the runner also serves `POST /daily-sip-trunk-webhook`, a local stand-in for [Pipecat Cloud's handler](/pipecat-cloud/guides/telephony/daily-sip-trunk) of Daily SIP-trunk notifications. The route starts a bot on the notification's per-call `sip_client` account and answers at once. The config-time `sip_trunk.test` probe is acknowledged without starting anything, and a notification without a usable `sip_client` is refused with HTTP 400. The whole notification reaches the bot as `runner_args.body`. To use it, run `python bot.py -t sip`, expose the port (`ngrok http 7860`), and create the trunk with `notification.webhook_url` set to `https://<host>/daily-sip-trunk-webhook`. The trunk, its security options and the handler contract are in [Daily SIP Trunk](/pipecat/telephony/daily-sip-trunk).
 
 <Warning>
   The runner's route does not verify the notification's `X-Siptrunk-Signature`;
@@ -114294,7 +115044,7 @@ Realtime mode adapts the pair's behavior in three ways:
 
 1. **Context writes are decoupled from `UserStoppedSpeakingFrame`.** Instead, the assistant response start triggers the user message write. This keeps the context correct even when the realtime service provides no turn frames and local turn detection (VAD) is disabled.
 2. **`UserStoppedSpeakingFrame` can fire without waiting for transcripts.** When local turn detection drives the conversation, this frame triggers the assistant response — letting it fire earlier reduces latency. The pair flips `wait_for_transcript=False` on the [stop strategies](/api-reference/server/utilities/turn-management/user-turn-strategies#stop-strategies) that support it.
-3. **Appended messages go straight to the realtime service.** An `LLMMessagesAppendFrame` queued ahead of the user aggregator, such as an RTVI `send-text` message, passes through it to the realtime service. Services that support it take the messages into their session as the frame passes, so the model has them straight away. The assistant aggregator then adds them to the context and decides when the model answers them, waiting for the bot and the user to stop talking.
+3. **Appended and edited messages go straight to the realtime service.** An `LLMMessagesAppendFrame`, `LLMMessagesUpdateFrame`, or `LLMMessagesTransformFrame` queued ahead of the user aggregator, such as an RTVI `send-text` message, passes through it to the realtime service. Services that support it take the messages into their session as the frame passes, so the model has them straight away. The assistant aggregator then adds them to the context and decides when the model answers them, waiting for the bot and the user to stop talking.
 
 Separately from realtime mode, services that propose turn boundaries from server-side VAD (OpenAI Realtime, Azure Realtime, Grok, Inworld) replace the default turn strategies with `ExternalUserTurnStrategies`, which resolve those proposals into `UserStartedSpeakingFrame` / `UserStoppedSpeakingFrame` and drive `on_user_turn_started` / `on_user_turn_stopped`. Services that propose nothing, either because they never do (Gemini Live, Nova Sonic, Ultravox) or because server-side turn detection was disabled at runtime (e.g. OpenAI Realtime with `turn_detection=False`), keep the defaults so locally-driven turn detection (e.g. local VAD) can fire the events. Passing custom `user_turn_strategies` opts out of this swap, unless `UserTurnStrategiesParams` extends a list.
 
@@ -116548,7 +117298,10 @@ The fundamental text container. Emitted by LLM services, consumed by context agg
   (default `None`): when set, tells the TTS service to skip this text -
   `includes_inter_frame_spaces` (default `False`): indicates whether
   leading/trailing spaces are already included - `append_to_context` (default
-  `True`): whether this text should be appended to the LLM context
+  `True`): whether this text should be appended to the LLM context -
+  `llm_provider_item_id` (default `None`): the id of the item in the LLM
+  provider's conversation this text is from, set by a realtime LLM service on
+  the user transcripts and reply text it pushes
 </Note>
 
 ### LLMTextFrame
@@ -118080,12 +118833,49 @@ Inherits from `ServiceMetadataFrame`.
 
 ### LLMServiceMetadataFrame
 
-Broadcast in both directions at pipeline start by an LLM service. Processors on either side, notably `LLMContextAggregatorPair`, read `is_realtime_service` to tell whether a realtime (speech-to-speech) service is in the pipeline and configure themselves accordingly. See [Realtime (Speech-to-Speech) Services](/api-reference/server/utilities/turn-management/external-turn-management#realtime-speech-to-speech-services).
+Broadcast in both directions at pipeline start by an LLM service. Processors on either side, notably `LLMContextAggregatorPair`, read `kind` to tell whether a realtime (speech-to-speech) or audio-input service is in the pipeline and configure themselves accordingly. See [Realtime (Speech-to-Speech) Services](/api-reference/server/utilities/turn-management/external-turn-management#realtime-speech-to-speech-services).
 
 Inherits from `ServiceMetadataFrame`.
 
-<ParamField path="is_realtime_service" type="bool" default="False">
-  Whether the broadcasting service is a realtime (speech-to-speech) LLM service.
+<ParamField path="kind" type="LLMServiceKind" default="LLMServiceKind.CASCADE">
+  The kind of the broadcasting service: `CASCADE` (a text LLM), `AUDIO_INPUT`
+  (an LLM that hears the user's audio itself in place of an STT service and
+  answers in text), or `REALTIME` (a speech-to-speech service). Keyword-only.
+  `LLMServiceKind` has boolean properties for what a kind implies:
+  `answers_user_turns_on_its_own`, `user_transcript_can_arrive_after_turn_end`,
+  `keeps_own_conversation_history`, and `answers_in_audio`.
+</ParamField>
+
+<ParamField
+  path="is_realtime_service"
+  type="InitVar[bool]"
+  default="False"
+  deprecated
+>
+  _Deprecated since 1.20.0, removed in 2.0.0._ Use `kind` instead:
+  `LLMServiceKind.REALTIME`, or a property of the kind such as
+  `kind.keeps_own_conversation_history`.
+</ParamField>
+
+### LLMContextRealtimeAttachFrame
+
+Gives a realtime LLM service the `LLMContext` ahead of its first `LLMContextFrame`, without starting its session. `LLMUserAggregator` pushes it each time a realtime service announces itself with an `LLMServiceMetadataFrame`, so the service can work out a context edit, such as an `LLMMessagesUpdateFrame`, that reaches it before then.
+
+<ParamField path="context" type="LLMContext" required>
+  The LLM context.
+</ParamField>
+
+### LLMContextRealtimeMessageWrittenFrame
+
+Pushed towards a realtime LLM service by `LLMUserAggregator` and `LLMAssistantAggregator` each time they write a message to the context from text that carries a `TextFrame.llm_provider_item_id`. It tells the service which items of its provider's conversation the message was written from, so it can find them when an `LLMMessagesUpdateFrame` or `LLMMessagesTransformFrame` removes the message or inserts after it.
+
+<ParamField path="message" type="LLMContextMessage" required>
+  The message, the same object the context holds.
+</ParamField>
+
+<ParamField path="provider_item_ids" type="list[str]" required>
+  The ids of the provider's items the message was written from, in the order
+  their text arrived.
 </ParamField>
 
 ## RTVI
@@ -120605,7 +121395,7 @@ worker = PipelineWorker(pipeline, params=params)
   byte and processing time). Pass `False` to turn it off.
 </ParamField>
 
-<ParamField path="enable_usage_metrics" type="bool" default="False">
+<ParamField path="enable_usage_metrics" type="bool" default="True">
   Whether to enable usage metrics tracking.
 </ParamField>
 
