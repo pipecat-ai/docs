@@ -1,12 +1,22 @@
 name: Release to Production
 
 # Production publishes from the `production` branch (set as the deployment
-# branch in Mintlify). `main` is the staging line. This workflow advances
-# `production` to the current `main`, which is what triggers a prod deploy.
+# branch in Mintlify). `main` holds what is ready to ship, and each next/*
+# branch holds docs waiting on a release. See .github/DEPLOYMENT.md.
 
 on:
   # Manual promotion only — run from the Actions tab.
   workflow_dispatch:
+    inputs:
+      train:
+        description: "Held docs to release along with main"
+        type: choice
+        default: none
+        options:
+          - none
+          - pipecat
+          - cloud
+          - client-web
 
 permissions:
   contents: write
@@ -19,18 +29,94 @@ concurrency:
 jobs:
   promote:
     runs-on: ubuntu-latest
+    env:
+      HAS_APP: ${{ secrets.DOCS_BOT_PRIVATE_KEY != '' }}
+      TRAIN: ${{ inputs.train }}
     steps:
+      - name: Check the request
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow from main."
+            exit 1
+          fi
+          if [ "$TRAIN" != "none" ] && [ "$HAS_APP" != "true" ]; then
+            echo "::error::Releasing held docs needs the DOCS_BOT_APP_ID and DOCS_BOT_PRIVATE_KEY secrets. Without them, merge next/$TRAIN into main with a PR, then run this with 'none'."
+            exit 1
+          fi
+
+      # Only the app can push the merge to main, past its branch rules.
+      - name: Generate app token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.DOCS_BOT_APP_ID }}
+          private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
+
       - name: Checkout main
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
-      - name: Fast-forward production to main
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Merge held docs
+        id: merge
+        if: inputs.train != 'none'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          before=$(git rev-parse HEAD)
+          scripts/merge-branch.sh "origin/next/$TRAIN"
+          if [ "$(git rev-parse HEAD)" = "$before" ]; then
+            echo "::notice::next/$TRAIN holds nothing new."
+          else
+            echo "before=$before" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The merged result must pass against what has actually shipped. This
+      # fails if the docs are released before the pipecat release is published.
+      - name: Find the latest pipecat release
+        id: pipecat
+        if: steps.merge.outputs.before
+        uses: ./.github/actions/pipecat-ref
+
+      - name: Checkout pipecat
+        if: steps.merge.outputs.before
+        uses: actions/checkout@v4
+        with:
+          repository: pipecat-ai/pipecat
+          ref: ${{ steps.pipecat.outputs.ref }}
+          path: _pipecat
+
+      - name: Check the merged docs
+        if: steps.merge.outputs.before
+        env:
+          BEFORE: ${{ steps.merge.outputs.before }}
+        run: |
+          # Out of the docs tree, so the link check doesn't scan it.
+          mv _pipecat "$RUNNER_TEMP/pipecat"
+          node scripts/check-imports.mjs --pipecat "$RUNNER_TEMP/pipecat" --format github
+          git diff --name-only "$BEFORE" HEAD -- '*.mdx' > "$RUNNER_TEMP/pages.txt"
+          python3 scripts/check-reference.py --pipecat "$RUNNER_TEMP/pipecat" \
+            --pages-from "$RUNNER_TEMP/pages.txt" --format github
+          python3 scripts/gen-rtvi-reference.py --pipecat "$RUNNER_TEMP/pipecat" --check
+          node scripts/docs-meta-lint.mjs --format github --git-base "$BEFORE"
+          npm install -g mint
+          scripts/check-links.sh
+
+      - name: Publish
         run: |
           sha=$(git rev-parse HEAD)
-          echo "Promoting main ($sha) to production"
-          # Non-force push: fails if production has diverged (e.g. a direct
-          # hotfix on production not yet in main), which is a deliberate guard.
-          git push origin "HEAD:production"
-          echo "### ✅ Promoted \`main\` (\`$sha\`) to \`production\`" >> "$GITHUB_STEP_SUMMARY"
+          # Non-force pushes: they fail if a branch moved or production has
+          # diverged (e.g. a direct hotfix), which is a deliberate guard.
+          if [ "$TRAIN" != "none" ]; then
+            git push origin HEAD:main
+          fi
+          git push origin HEAD:production
+          echo "### ✅ Released \`$sha\` to \`production\` (held docs: $TRAIN)" >> "$GITHUB_STEP_SUMMARY"
