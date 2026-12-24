@@ -94142,23 +94142,18 @@ or cleanup, remaining owned tasks and clients are released idempotently.
 This community package is maintained by Memcode outside Pipecat core. Consult
 its changelog for the exact latest tested Pipecat and `memcode-sdk` versions.
 
-# MemorySync Memory
+# MemorySync Long-Term Memory
 Source: https://docs.pipecat.ai/api-reference/server/services/memory/memorysync.md
 
-The pipecat-memorysync integration gives Pipecat voice agents long-term, cross-session memory backed by MemorySync — budgeted recall that never stalls a reply.
+MemorySyncMemoryService gives Pipecat agents memory across calls: budgeted recall into the LLM context and fact capture from caller turns.
 
 ## Overview
 
-The `pipecat-memorysync` integration connects
-[MemorySync](https://memorysync.io), a managed long-term memory layer, to
-Pipecat voice pipelines. It ships one `FrameProcessor`:
-`MemorySyncMemoryService` sits between the user context aggregator and the LLM
-service, enriches every `LLMContextFrame` with relevant memories under a hard
-time budget (default 1.2 s), and mines the same frames for new turns to
-persist in the background — so the frame is always pushed on time, enriched or
-not. Capture is delta-only with deterministic idempotency seeds, and the
-injected memory block is excluded from capture, so recalled context never
-re-enters storage.
+`MemorySyncMemoryService` gives Pipecat agents long-term memory across calls,
+backed by [MemorySync](https://memorysync.io). Placed before the LLM, it adds
+the caller's relevant memories to each `LLMContextFrame` within a time budget,
+and sends the caller's new turns to MemorySync, which extracts the facts in
+them and stores those.
 
 <CardGroup cols={2}>
   <Card
@@ -94166,132 +94161,282 @@ re-enters storage.
     icon="github"
     href="https://github.com/memorysyncio/memorysync-pipecat"
   >
-    Source code, foundational example, and issues for the Pipecat integration
+    Source code, changelog, and issues for `pipecat-memorysync`
   </Card>
   <Card
-    title="Documentation"
+    title="Example Implementation"
+    icon="play"
+    href="https://github.com/pipecat-ai/pipecat-examples/tree/main/memorysync-memory"
+  >
+    A voice agent that remembers callers across calls
+  </Card>
+  <Card
+    title="MemorySync Documentation"
     icon="book"
     href="https://docs.memorysync.io/guides/pipecat"
   >
-    Full MemorySync guide for Pipecat pipelines
+    MemorySync's Pipecat guide, with billing and troubleshooting
   </Card>
-  <Card title="Website" icon="globe" href="https://memorysync.io">
-    Learn more about MemorySync
-  </Card>
-  <Card title="Dashboard" icon="key" href="https://app.memorysync.io">
-    Manage your MemorySync account and API keys
+  <Card
+    title="MemorySync Dashboard"
+    icon="key"
+    href="https://app.memorysync.io"
+  >
+    Create API keys and browse stored memories
   </Card>
 </CardGroup>
 
 ## Installation
 
-This is a community-maintained package distributed separately from `pipecat-ai`:
+This community-maintained package is distributed separately from `pipecat-ai`:
 
 ```bash
 uv add pipecat-memorysync
 ```
 
-Requires `pipecat-ai>=1.0.0` and Python 3.10+.
+Requires Python 3.11 or later and `pipecat-ai>=1.0.0,<2`.
 
 ## Prerequisites
 
 ### MemorySync Account Setup
 
-Before using the MemorySync integration, you need:
+Before using the MemorySync memory service, you need:
 
-1. **MemorySync API Key**: Get one at
-   [app.memorysync.io](https://app.memorysync.io)
-2. Set it as the `MEMORYSYNC_API_KEY` environment variable, or pass it as the
-   `api_key` constructor argument.
+1. **MemorySync Account**: Sign up at
+   [app.memorysync.io](https://app.memorysync.io/register). There is a free
+   plan.
+2. **API Key**: Select a project in the dashboard header, then create a key on
+   the **My API Keys** page with **Read** and **Write** selected. A key created
+   inside a project needs no `project_id`.
+3. **A Stable User ID**: Memories are stored and recalled under `user_id`, so
+   each caller needs an ID that is the same on every call, such as an account
+   ID or a phone number. A new ID on every call recalls nothing.
+
+### Required Environment Variables
+
+- `MEMORYSYNC_API_KEY`: Your MemorySync API key, used when `api_key` is not
+  passed
 
 ## Configuration
 
-### `MemorySyncMemoryService`
+```python
+from pipecat_memorysync import MemorySyncMemoryService
+```
 
-Inserted **after** the user context aggregator and **before** the LLM service.
-On each `LLMContextFrame`, fetches user-scoped memories from MemorySync under
-a hard budget and appends them as a system message to the context, then
-persists any new turns in the background.
+### MemorySyncMemoryService
 
 <ParamField path="user_id" type="str" required>
-  Required — MemorySync memory is user-scoped. Use a stable end-user id.
+  The caller. Memories are stored and recalled under this ID. Raises
+  `ValueError` when empty.
 </ParamField>
 
-<ParamField path="api_key" type="str" default="None">
-  MemorySync API key. Falls back to the `MEMORYSYNC_API_KEY` environment
-  variable.
+<ParamField path="api_key" type="str | None" default="None">
+  MemorySync API key. When `None`, the `MEMORYSYNC_API_KEY` environment variable
+  is used. Raises `ValueError` when neither is set.
 </ParamField>
 
-<ParamField path="session_id" type="str" default="None">
-  Stable id for this call, used to scope the conversation transcript.
-  Auto-generated per service lifetime when absent.
+<ParamField path="session_id" type="str | None" default="None">
+  ID of this call. Facts from the call carry it in their metadata as
+  `session_id`, prefixed and normalized: `"Call 7F3A"` becomes
+  `"pipecat::call-7f3a"`. When `None`, each service instance generates a random
+  ID.
 </ParamField>
 
-<ParamField path="params" type="InputParams" default="InputParams()">
-  Runtime tuning, see below.
+<ParamField path="project_id" type="str | None" default="None">
+  MemorySync project ID, needed only when the API key is not bound to a project.
+  Without it, such a key gets `400 PROJECT_ID_REQUIRED`, and nothing is recalled
+  or stored.
 </ParamField>
 
-### `InputParams`
-
-<ParamField path="top_k" type="int" default="5">
-  Memories injected per turn.
+<ParamField path="base_url" type="str | None" default="None">
+  MemorySync API address. When `None`, the `MEMORYSYNC_BASE_URL` environment
+  variable is used, or `https://api.memorysync.io` when it is unset.
 </ParamField>
 
-<ParamField path="recall_timeout" type="float" default="1.2">
-  Hard recall budget in seconds. On timeout the frame proceeds unenriched — a
-  slow memory backend can never stall a voice reply.
+<ParamField path="params" type="InputParams | None" default="None">
+  Recall and injection settings. See [InputParams](#inputparams) below. When
+  `None`, the defaults apply.
 </ParamField>
 
-<ParamField path="add_as_system_message" type="bool" default="True">
-  Inject the memory block as a `system` message (else it is appended to the
-  latest user message).
-</ParamField>
+### InputParams
 
-<ParamField path="position" type="str" default='"end"'>
-  Where the memory block lands in the message list (`"start"` or `"end"`).
-</ParamField>
-
-<ParamField path="min_prompt_chars" type="int" default="8">
-  Skip recall for user prompts shorter than this.
-</ParamField>
+| Parameter               | Type    | Default                                                                                                    | Description                                                                                                                      |
+| ----------------------- | ------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `top_k`                 | `int`   | `6`                                                                                                        | Maximum memories recalled per turn, from 1 to 20.                                                                                |
+| `recall_timeout`        | `float` | `1.2`                                                                                                      | Seconds a turn waits for recall. When it runs out, the frame goes on to the LLM without memories. Greater than 0 and at most 30. |
+| `min_prompt_chars`      | `int`   | `8`                                                                                                        | Recall is skipped when the caller's latest message is shorter than this many characters.                                         |
+| `system_prompt`         | `str`   | `"Relevant memories (via MemorySync): what the user said before, and what their organization has stored:"` | First line of the injected memory block.                                                                                         |
+| `add_as_system_message` | `bool`  | `True`                                                                                                     | Inject the memory block as a `system` message. `False` injects it as a `user` message.                                           |
+| `position`              | `int`   | `1`                                                                                                        | Index in the context's message list where the memory block is inserted, capped at the length of the list.                        |
 
 ## Usage
 
+### Basic Setup
+
+Place the service between the user context aggregator and the LLM:
+
 ```python
+import os
+
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat_memorysync import MemorySyncMemoryService
 
 memory = MemorySyncMemoryService(
-    api_key="ms_...",       # or MEMORYSYNC_API_KEY env var
-    user_id="caller-42",    # stable end-user id
-    session_id="call-123",  # optional: scope to this call
+    api_key=os.getenv("MEMORYSYNC_API_KEY"),
+    user_id="caller-42",
 )
 
-pipeline = Pipeline([
-    transport.input(),
-    stt,
-    context_aggregator.user(),
-    memory,   # enrich with memories + capture new turns, on budget
-    llm,
-    tts,
-    transport.output(),
-    context_aggregator.assistant(),
-])
+context = LLMContext()
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        memory,
+        llm,
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
 ```
 
-<Note>
-  Reads and writes both degrade gracefully — HTTP errors, quota limits, and
-  timeouts all result in "no memories this turn" and nothing propagates into the
-  pipeline. On `EndFrame`, queued writes get a bounded window to land so the
-  call's final exchange is never lost.
-</Note>
+### With Custom Parameters
 
-## Compatibility
+```python
+memory = MemorySyncMemoryService(
+    api_key=os.getenv("MEMORYSYNC_API_KEY"),
+    user_id="caller-42",
+    session_id="call-7f3a",
+    params=MemorySyncMemoryService.InputParams(
+        top_k=10,
+        recall_timeout=2.0,
+        add_as_system_message=False,
+    ),
+)
+```
 
-The integration requires `pipecat-ai>=1.0.0` (tested with Pipecat v1.8.1,
-through `pipecat.tests.utils.run_test` — the framework's own harness). Check
-the [source repository](https://github.com/memorysyncio/memorysync-pipecat)
-for the latest tested version and changelog.
+### Identifying a Phone Caller
+
+On telephony transports, `runner_args.call_data` holds the caller's number once
+`create_transport()` has run, which makes a stable `user_id`:
+
+```python
+from pipecat.runner.types import RunnerArguments
+from pipecat.runner.utils import create_transport
+
+
+async def bot(runner_args: RunnerArguments):
+    transport = await create_transport(runner_args)
+    call_data = runner_args.call_data
+    if not call_data or not call_data.from_number:
+        raise ValueError("No caller number, so no stable user_id for memory")
+    memory = MemorySyncMemoryService(user_id=f"phone:{call_data.from_number}")
+    ...
+```
+
+Without a number there is no stable ID for the caller, so the sample ends the
+session rather than mix several callers' memories under one ID. Twilio sends
+the number only when the TwiML passes it as a `from_number` stream parameter.
+The [example implementation](https://github.com/pipecat-ai/pipecat-examples/tree/main/memorysync-memory)
+shows the TwiML.
+
+### Greeting a Returning Caller
+
+The service recalls on caller turns, so a greeting the bot speaks before the
+caller says anything has no memories. To greet a returning caller by name,
+fetch the caller's memories with [get_context_block()](#get_context_block) when
+the client connects:
+
+```python
+import asyncio
+
+from pipecat.frames.frames import LLMRunFrame
+
+
+@transport.event_handler("on_client_connected")
+async def on_client_connected(transport, client):
+    try:
+        known = await asyncio.wait_for(memory.get_context_block(), timeout=2.0)
+    except asyncio.TimeoutError:
+        known = ""
+    if known:
+        instruction = f"{known}\n\nWelcome the caller back, by name if you know it."
+    else:
+        instruction = "Say hello and ask for the caller's name."
+    context.add_message({"role": "developer", "content": instruction})
+    await worker.queue_frames([LLMRunFrame()])
+```
+
+## Frames
+
+**Sent to the service:**
+
+| Frame             | Fields    | Effect                                                                                                                              |
+| ----------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `LLMContextFrame` | `context` | Adds the memories recalled for the caller's latest message to `context`, sends the caller's new messages, then passes the frame on. |
+| `EndFrame`        |           | Waits up to 3 seconds for pending sends, then passes the frame on.                                                                  |
+| `CancelFrame`     |           | Passes the frame on, then waits up to 0.5 seconds for pending sends.                                                                |
+
+## Methods
+
+### get_context_block()
+
+```python
+async def get_context_block(hint: str = "") -> str
+```
+
+Returns the caller's memories as a block ready for a prompt, recalled for `hint`
+(a profile of the caller when `hint` is empty), or `""` when there are none or
+the request fails. `recall_timeout` doesn't apply, so bound the call with
+`asyncio.wait_for()` during a call.
+
+### get_memories()
+
+```python
+async def get_memories(limit: int = 20) -> list[dict]
+```
+
+Returns up to `limit` of the caller's stored memories, newest first, as
+[MemorySync memory objects](https://docs.memorysync.io/api/memory/list-memories)
+with the fact in `raw_text`, or an empty list when the request fails. `limit`
+is at most 1,000, and `limit=0` returns all of them.
+
+### aclose()
+
+```python
+async def aclose() -> None
+```
+
+Waits up to 3 seconds for pending sends, then closes the HTTP client. Call it
+when you are done with the service, such as after `await runner.run()` returns.
+
+## Notes
+
+- **What is stored**: Only the caller's messages are sent. MemorySync extracts
+  the lasting facts in them and stores those, not the transcript, and filler
+  such as "okay" stores nothing. Consecutive user messages are sent as one
+  turn, so an utterance split at a pause arrives whole. The assistant message
+  before a turn goes along as context, so a short answer can be understood,
+  and is never stored. Facts become searchable a few seconds after the turn.
+- **What is recalled**: Recall returns the caller's memories and, when the
+  organization has them, memories from its connectors and web crawler. The
+  default `system_prompt` tells the LLM so.
+- **One memory block**: A turn that recalls memories replaces the block the
+  service added on an earlier turn, so the context holds one such block at
+  most. The service never sends a block of its own to MemorySync as a caller
+  message.
+- **Failures stay out of the pipeline**: A timeout, network error, or plan
+  limit means no memories for that turn, and the frame goes on. A send that
+  fails on a timeout, network error, rate limit, or server error is tried again
+  on later frames, up to 3 attempts in all, and MemorySync recognizes a resent
+  turn, so it is not extracted twice. A send refused with any other 4xx status
+  is not tried again. A rejected key (HTTP 401 or 403) or a missing project
+  (`400 PROJECT_ID_REQUIRED`) is also logged once as a warning.
 
 # Ormem Memory
 Source: https://docs.pipecat.ai/api-reference/server/services/memory/ormem.md
