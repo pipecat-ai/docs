@@ -64,7 +64,7 @@ const ENFORCED = new Set([1, 8, 13, 15, 16, 17, 18, 19]);
 const EXPECTED_OPENAPI_PAGES = 28;
 const EXPECTED_URL_STUBS = {
   "api-reference/server/links/server-reference":
-    "https://reference-server.pipecat.ai/",
+    "https://reference-server.pipecat.ai/en/stable/",
   "api-reference/client/ios/api-reference": "https://docs-ios.pipecat.ai/",
   "api-reference/client/android/api-reference":
     "https://docs-android.pipecat.ai/",
