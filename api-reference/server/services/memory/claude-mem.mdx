@@ -1,0 +1,198 @@
+---
+title: "Claude-Mem Memory"
+sidebarTitle: "Claude-Mem"
+description: "Add local-first, fail-open Claude-Mem memory to Pipecat voice agents with zero-daemon SQLite or optional local worker persistence."
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="Claude-Mem"
+  maintainerUrl="https://github.com/thedotmack/claude-mem"
+  repo="https://github.com/ajsai47/pipecat-claude-mem"
+/>
+
+## Overview
+
+`pipecat-claude-mem` adds local-first, cross-session memory to Pipecat voice
+agents via a single `FrameProcessor`: `ClaudeMemMemoryService`. It runs after
+the user context aggregator and before the LLM service.
+
+- **`mode="local"` (default):** Zero daemon and zero API key. Uses Python's
+  standard-library `sqlite3` scoped by `project`, `user_id`, and `session_id`
+  with revision-ordered decision recall and explicit observation lookup.
+- **`mode="worker"` (optional):** Connects to a local
+  [Claude-Mem](https://github.com/thedotmack/claude-mem) HTTP worker
+  (`http://127.0.0.1:37777`) using Pipecat's bundled `aiohttp`.
+- **Voice-safe fail-open latency budget:** Recall runs under a strict
+  `recall_timeout_secs` (default `0.35s`) and fails open on timeout or backend
+  errors so voice turns are never stalled.
+- **Untrusted reference framing & opt-in capture:** Injects a bounded
+  `developer` (or `user`) context block only when recall returns non-empty
+  memories. Background turn capture is disabled by default
+  (`capture_turns=False`).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/ajsai47/pipecat-claude-mem"
+  >
+    Package source, foundational example, tests, changelog, and issues
+  </Card>
+  <Card
+    title="Claude-Mem"
+    icon="book"
+    href="https://github.com/thedotmack/claude-mem"
+  >
+    Learn more about Claude-Mem local memory architecture
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add pipecat-claude-mem
+```
+
+Requires Python 3.11–3.14 and `pipecat-ai>=1.10.0`. Adds no extra runtime
+dependencies beyond `pipecat-ai`.
+
+## Prerequisites
+
+- **`mode="local"` (default):** No account, daemon, or API key required.
+- **`mode="worker"` (optional):** A running local Claude-Mem worker (defaults to
+  `http://127.0.0.1:37777`).
+
+## Configuration
+
+### `ClaudeMemMemoryService`
+
+Inserted **after** the user context aggregator and **before** the LLM service.
+
+<ParamField path="project" type="str" default='"default"'>
+  Non-empty project namespace isolating memories.
+</ParamField>
+
+<ParamField path="user_id" type="str | None" default="None">
+  Optional caller identifier enabling cross-session recall within a project.
+</ParamField>
+
+<ParamField path="session_id" type="str | None" default="None">
+  Optional session or call identifier. Isolates local queries automatically when
+  `user_id` is omitted.
+</ParamField>
+
+<ParamField path="mode" type='"local" | "worker"' default='"local"'>
+  Storage backend: zero-daemon SQLite (`"local"`) or local Claude-Mem HTTP
+  worker (`"worker"`).
+</ParamField>
+
+<ParamField path="db_path" type="str | Path | None" default="None">
+  SQLite path for `mode="local"`. Defaults to
+  `~/.claude-mem/pipecat-memory.sqlite3`.
+</ParamField>
+
+<ParamField path="worker_url" type="str" default='"http://127.0.0.1:37777"'>
+  Base URL of the local Claude-Mem worker when `mode="worker"`.
+</ParamField>
+
+<ParamField path="session" type="aiohttp.ClientSession | None" default="None">
+  Optional caller-managed HTTP session for `mode="worker"`. If omitted, the
+  service creates one in `setup()` and closes it in `cleanup()`.
+</ParamField>
+
+<ParamField
+  path="params"
+  type="ClaudeMemMemoryService.InputParams | None"
+  default="None"
+>
+  Retrieval, latency, framing, and capture configuration.
+</ParamField>
+
+### `InputParams`
+
+| Parameter                         | Type    | Default | Description                                                                          |
+| --------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------ |
+| `recall_limit`                    | `int`   | `3`     | Maximum number of memories injected per turn (`1`–`20`).                             |
+| `recall_timeout_secs`             | `float` | `0.35`  | Per-turn latency budget in seconds; fails open on timeout or error.                  |
+| `store_timeout_secs`              | `float` | `2.0`   | Timeout in seconds for background or explicit worker saves.                          |
+| `max_context_chars`               | `int`   | `1500`  | Character cap on the injected untrusted memory context block.                        |
+| `capture_turns`                   | `bool`  | `False` | Opt-in background capture of permitted user turns via `create_task()`.               |
+| `add_as_system_message`           | `bool`  | `True`  | Inject as a `developer` message (`True`) or `user` message (`False`).                |
+| `position`                        | `int`   | `1`     | Insertion index in LLM context messages (clamped to `[0, len(messages)]`).           |
+| `scope_to_session`                | `bool`  | `False` | Restrict local queries to `session_id` even when `user_id` is also supplied.         |
+| `replace_previous_memory_message` | `bool`  | `True`  | Replace prior injected Claude-Mem context blocks on subsequent turns.                |
+
+## Usage
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat_claude_mem import ClaudeMemMemoryService
+
+memory = ClaudeMemMemoryService(
+    project="voice-assistant",
+    user_id="caller-42",
+    session_id="call-001",
+    mode="local",
+    params=ClaudeMemMemoryService.InputParams(
+        recall_limit=3,
+        recall_timeout_secs=0.35,
+        capture_turns=False,
+    ),
+)
+
+context = LLMContext()
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        memory,
+        llm,
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+Use `await memory.get_memories()` on client connection for personalized
+greetings and `await memory.add_memory(...)` to record explicit decisions or
+observations. A complete runnable example is available at
+`examples/rag-claude-mem.py` in the package repository.
+
+## Benchmark Comparison vs. Mem0 (Sealed Held-Out Evaluation)
+
+In a sealed, unseen held-out Long-History Stress Test (`seed=20261222`, 64 notes per
+workspace across 4 paired workspaces = 256 notes total, 72 unseen questions across
+direct lookups, paraphrases, free-form notes, 4–5 step revision chains, prior
+decisions, and cross-project isolation, evaluated with `gemini-2.5-flash` at
+`temperature=0`), Claude-Mem Hybrid retrieval was compared against a vector-only
+`Mem0` retrieval proxy (without write-time LLM consolidation):
+
+| System | Overall Accuracy | Recall@3 | Context Purity | Stale / Cross Leaks | Current (4–5 Revs) | Prior Decision | Isolation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Claude-Mem Hybrid** | **60/72 (83.3%)** | **87.5%** | **65.3%** | **4** | **8/12** | **12/12** | **12/12** |
+| **Pipecat (`Mem0` vector proxy)** | 56/72 (77.8%) | 86.1% | 44.4% | 6 | 7/12 | 9/12 | 12/12 |
+
+- **Where Claude-Mem improves on vector-only recall:** Grouping revisions per subject
+  lifted prior-decision recall to `12/12` (vs. `9/12`), improved context purity
+  by `+20.9` percentage points (`65.3%` vs. `44.4%`), and reduced stale leakage
+  (`4` vs. `6`) while using fewer prompt tokens (`10,975` vs. `11,850`).
+- **Disclosure & tradeoffs:** Production Mem0 also offers an optional LLM write-time
+  consolidation pass (not exercised in the zero-write-cost vector proxy above). On
+  unseen update phrasing outside its structured patterns, Claude-Mem can miss the
+  newest revision (`8/12` current vs. `7/12`), and both approaches tied at `6/12`
+  on unstructured bare-command free-form notes.
+
+## Compatibility
+
+Tested with Pipecat v1.19.0. See the repository's changelog for the latest
+tested version.
