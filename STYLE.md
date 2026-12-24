@@ -136,6 +136,11 @@ constraint. Keep it to one or two sentences.
 
 State errors as their own sentence: "Raises `ClassifierError` when…".
 
+When a parameter needs more than about three input and output examples, keep
+one in its description and put the rest in a table under its own heading,
+linked from the description. Add a later case as a row, not a sentence. See
+[Voice Formatter](/api-reference/server/utilities/text/voice-formatter#units).
+
 ### Deprecations
 
 Mark the entry itself; don't add a separate Note elsewhere on the page. Use the
@@ -251,6 +256,7 @@ Size the edit to the change:
 | Change                   | Edit                                                                      |
 | ------------------------ | ------------------------------------------------------------------------- |
 | New or changed parameter | One `<ParamField>` or table row. No Note, no example, no overview change. |
+| New case of a parameter  | One row in the parameter's examples table, if it has one.                 |
 | New event                | One table row, plus a handler snippet if the page shows one per event.    |
 | Changed default          | The default value, and the description only if it is now wrong.           |
 | New class in a family    | Its page, plus every table, list, and count that names its siblings.      |
