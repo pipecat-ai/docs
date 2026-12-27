@@ -64148,8 +64148,11 @@ stt = VoiceittSTTService(
 - **Audio**: Voiceitt takes 16 kHz mono audio. The service resamples any input
   rate, including 8 kHz telephony audio. English only.
 - **Turn-taking**: Speakers with atypical speech often pause longer. If users
-  get cut off, raise the VAD's `stop_secs`. See the repository README for
-  guidance.
+  get cut off, raise the `streaming_vad_min_silence_length` setting rather than
+  the VAD's `stop_secs`: a longer window also recognizes halting speech more
+  accurately. Keep Smart Turn on. See the
+  [repository README](https://github.com/voiceitt/pipecat-voiceitt#turn-taking-for-atypical-speech)
+  for suggested values.
 - **Capacity**: Each running service holds one Voiceitt recognition slot for
   the whole call. If no slot is free, the service pushes a permanent
   `ErrorFrame` that says which limit was hit.
@@ -72234,6 +72237,11 @@ TTS with Boson AI's Higgs TTS: BosonTTSService streams over a WebSocket, and Bos
 </CardGroup>
 
 ## Installation
+
+<Warning>
+  `pipecat-boson` 0.3.1 requires `pipecat-ai` earlier than 1.19, so it can't be
+  installed alongside Pipecat 1.19 or later.
+</Warning>
 
 Install the community-maintained package from PyPI:
 
@@ -86208,6 +86216,11 @@ text-only responses.
 
 ## Installation
 
+<Warning>
+  `pipecat-boson` 0.3.1 requires `pipecat-ai` earlier than 1.19, so it can't be
+  installed alongside Pipecat 1.19 or later.
+</Warning>
+
 Install the community-maintained package from PyPI:
 
 ```bash
@@ -92661,12 +92674,11 @@ not changed or delayed.
 
 `MeshLiteAvatarProcessor` is a pass-through processor. It answers the page's
 `meshlite-session` RTVI request with a MeshLite session created with your secret key,
-and reads the words the bot speaks: when a reply is clearly in another language
-(English, French or Mandarin Chinese), it sends a `meshlite-language` server message and
-the page switches to the lip model of that language. The lips follow the bot's voice,
-not the visitor's speech-to-text. In the page, the MeshLite web SDK takes the bot's
-audio track and Pipecat's RTVI events with `avatar.attachPipecat(client)`; on
-`botInterrupted` the face stops at once.
+and reads the words the bot speaks: when it recognises a change of language, it sends a
+`meshlite-language` server message and the page updates the lips. The bot can speak any
+language. The lips follow the bot's voice, not the visitor's speech-to-text. In the page,
+the MeshLite web SDK takes the bot's audio track and Pipecat's RTVI events with
+`avatar.attachPipecat(client)`; on `botInterrupted` the face stops at once.
 
 Place it after the TTS service. Tested with the SmallWebRTC transport; the processor
 only uses RTVI messages, so other browser transports should work too.
@@ -92748,9 +92760,7 @@ Constructor parameters for `MeshLiteAvatarProcessor` (keyword arguments):
 </ParamField>
 
 <ParamField path="language" type="Language | str" default="None">
-  The language the bot speaks at the start. It picks the lip model of each new
-  session: English, French or Mandarin Chinese; any other language uses
-  MeshLite's multilingual lip model (`auto`).
+  The language the bot speaks at the start. Any language works.
 </ParamField>
 
 <ParamField path="max_sessions" type="int" default="3">
@@ -97396,11 +97406,13 @@ uv add "wikivectors[pipecat]"
 
 ## Prerequisites
 
-`search_wikipedia` and `get_wikipedia_pages` work without an API key (500 free tries per hour). For `answer_wikipedia_question`, `check_wikipedia_claims`, `get_wikipedia_page_facts`, and higher rate limits, create a free key (1,000 calls per month) at [wikivectors.com/account](https://wikivectors.com/account).
+Every tool needs an API key, and building the tools without one raises
+`ValueError`. Create a free key at
+[wikivectors.com/account](https://wikivectors.com/account).
 
 ### Environment Variables
 
-- `WIKIVECTORS_KEY`: WikiVectors API key. Optional for search and page lookups; required for answers, claim checks, and infobox facts.
+- `WIKIVECTORS_KEY`: WikiVectors API key. Required unless you pass `api_key`.
 
 ## Configuration
 
@@ -97417,8 +97429,8 @@ from wikivectors.pipecat import (
 `wikivectors_tools()` returns a list of Pipecat `FunctionSchema` objects with attached async handlers (auto-registered by `LLMContext` on Pipecat 1.14+). `wikivectors_tools_schema()` wraps the same tools in a `ToolsSchema`.
 
 <ParamField path="api_key" type="str | None" default="None">
-  WikiVectors API key. When `None`, reads `WIKIVECTORS_KEY` from the environment
-  or uses keyless free tries for search and page lookups.
+  WikiVectors API key. When `None`, reads `WIKIVECTORS_KEY` from the
+  environment. Raises `ValueError` if neither is set.
 </ParamField>
 
 <ParamField path="base_url" type="str" default='"https://wikivectors.com"'>
@@ -97688,15 +97700,6 @@ tested version and changelog.
 Source: https://docs.pipecat.ai/api-reference/server/services/translation/gmicloud.md
 
 GmicloudTranslationService provides segmented speech-to-speech translation in Pipecat pipelines, powered by GMI Cloud models.
-
-<Note>
-  **Community-maintained integration.** This service is built and maintained by
-  [Jayanng](https://github.com/Jayanng). Pipecat does not test or officially
-  support it. Please report issues and request changes on the [source
-  repository](https://github.com/Jayanng/pipecat-gmicloud-translation). Learn
-  more about [community
-  integrations](/api-reference/server/services/community-integrations).
-</Note>
 
 ## Overview
 
@@ -103809,7 +103812,13 @@ For continuous 80 ms streaming with 2-channel echo-proof barge-in and
 backchannel rejection:
 
 ```python
+from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
 
 from duplexturn.plugins.pipecat_plugin import DuplexTurnPipecatProcessor
 
@@ -103824,7 +103833,22 @@ processor = DuplexTurnPipecatProcessor(
 # Place in the pipeline where it observes both user InputAudioRawFrame and
 # agent OutputAudioRawFrame / TTSAudioRawFrame (or call feed_agent_pcm16()
 # from your playback sink for tighter acoustic alignment):
-pipeline = Pipeline([transport.input(), stt, llm, tts, processor, transport.output()])
+context = LLMContext()
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+    context,
+    user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+)
+
+pipeline = Pipeline([
+    transport.input(),
+    stt,
+    user_aggregator,
+    llm,
+    tts,
+    processor,
+    transport.output(),
+    assistant_aggregator,
+])
 ```
 
 See the full-duplex pipeline test in
