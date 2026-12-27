@@ -9,7 +9,7 @@ Everything is in the current directory:
 
 - `facts.md`: results of scripted checks, and where each page and source tree is.
   Start here.
-- `pr.md`: the pull request description.
+- `pr.md`: the pull request description and the author's comments.
 - `changes.diff`: the PR's other changes, such as the Supported Services row and
   the `docs.json` entry.
 - `integration-N/pages/`: the docs pages the PR adds or changes.
@@ -37,9 +37,12 @@ Nothing can be run. Judge by reading, and say when a conclusion is inferred.
    repository, not a company or project they aren't part of. Nothing reads as
    official when it isn't. No benchmarks or marketing claims the reader can't
    verify. Limits a user would want to know about are stated.
-4. **It has run against the real service.** Look at what the description and
-   README say was tested. Mocked transports, scripted replies and assembled demos
-   are not a live run.
+4. **There's a demo video.** `facts.md` says whether the author linked one. The
+   video is our proof that the integration runs against the real service. You
+   can't watch it, so don't guess what it shows: give the maintainer the link to
+   watch. It doesn't count if the author says it's simulated, replayed or mocked.
+   With a video that counts, don't ask for logs or more testing.
+   Watching it is the maintainer's step, so that alone never lowers the verdict.
 5. **The repository is complete**, per `COMMUNITY_INTEGRATIONS.md`.
 
 Don't ask for a redirect for a new page, even though the requirements mention
@@ -47,8 +50,12 @@ one. CI already checks links, formatting of metadata and `llms.txt`.
 
 ## Severity
 
+Each `FAIL (required)` line in `facts.md`, and a missing demo video, fails a CI
+check on the PR. List every one of them under Required.
+
 - **Required:** a reader would hit a failure or be harmed, the page misleads, or
-  nothing shows it has worked against the real service.
+  there's no demo video that counts, or a scripted check says
+  `FAIL (required)`.
 - **Smaller fix:** a real but lesser problem, such as a missing required file or
   a wrong default.
 - Leave out style preferences and anything you wouldn't hold a PR for or ask the
@@ -70,15 +77,15 @@ it under 400 words. Don't include images, HTML or `@` mentions.
 
 One or two sentences on why.
 
-### Required
+### Required (for the PR author)
 
 Numbered. Each says what is wrong, where (`file:line`), and what to change.
-Write these to the contributor.
+Write these to the author.
 
-### Smaller fixes
+### Smaller fixes (for the PR author)
 
 Bullets, written to the contributor.
 
 ### For the maintainer
 
-What you couldn't verify and they should, such as what the demo video shows.
+What you couldn't verify and they should. Start with the demo video link, if any.
