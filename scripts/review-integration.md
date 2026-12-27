@@ -12,7 +12,7 @@ Everything is in the current directory:
 - `pr.md`: the pull request description and the author's comments.
 - `changes.diff`: the PR's other changes, such as the Supported Services row and
   the `docs.json` entry.
-- `integration-N/pages/`: the docs pages the PR adds or changes.
+- `integration-N/pages/`: the docs pages the PR adds.
 - `integration-N/source/`: the integration's repository, as plain files.
 - `pipecat/`: the Pipecat framework source the docs describe.
   `pipecat/COMMUNITY_INTEGRATIONS.md` lists the requirements.

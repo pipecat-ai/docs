@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Collect what's needed to review a community integration PR.
 
-Given a docs PR number, this writes a directory holding the changed community
-pages, the PR description, a shallow copy of each integration's source, and
+Given a docs PR number, this writes a directory holding the community pages it
+adds, the PR description, a shallow copy of each integration's source, and
 `facts.md` with the results of the checks that need no judgment. The reviewing
 agent (see scripts/review-integration.md) reads that directory and nothing else.
 
@@ -28,8 +28,7 @@ import urllib.request
 from pathlib import Path
 
 MAX_INTEGRATIONS = 3
-# Above this many changed community pages the PR is a maintenance sweep, not a
-# submission.
+# Above this many new community pages the PR isn't a submission.
 BULK_EDIT = 10
 MAX_FILE_BYTES = 500_000
 
@@ -120,6 +119,26 @@ def unbadged_repo(path, page):
         return None
     link = git[1] if git else next(iter(PIPECAT_REPO.findall(page)), "")
     return link.rstrip(".").removesuffix(".git")
+
+
+def on_main(repo, path):
+    args = ["gh", "api", f"repos/{repo}/contents/{path}?ref=main", "--silent"]
+    return subprocess.run(args, capture_output=True).returncode == 0
+
+
+def added_pages(files, base, exists_on_main):
+    """The pages this PR lists for the first time.
+
+    Changes to existing pages aren't submissions. Neither is a page a holding
+    branch is only picking up from main.
+    """
+    return [
+        item["filename"]
+        for item in files
+        if item["status"] == "added"
+        and item["filename"].endswith(".mdx")
+        and not (base != "main" and exists_on_main(item["filename"]))
+    ]
 
 
 def gh_json(path, paginate=False):
@@ -244,18 +263,12 @@ def collect(pr_number, repo, out):
     head_repo = (pr["head"]["repo"] or pr["base"]["repo"])["full_name"]
     head = pr["head"]["sha"]
 
-    pages, added = {}, set()
-    for item in files:
-        path = item["filename"]
-        if not path.endswith(".mdx") or item["status"] == "removed":
-            continue
+    pages = {}
+    for path in added_pages(files, pr["base"]["ref"], lambda path: on_main(repo, path)):
         blob = gh_json(f"repos/{head_repo}/contents/{path}?ref={head}")
         text = base64.b64decode(blob["content"]).decode(errors="replace")
-        new_page = item["status"] == "added"
-        if BADGE in text or (new_page and unbadged_repo(path, text) is not None):
+        if BADGE in text or unbadged_repo(path, text) is not None:
             pages[path] = text
-            if new_page:
-                added.add(path)
 
     if not pages or len(pages) > BULK_EDIT:
         return 0, []
@@ -308,16 +321,11 @@ def collect(pr_number, repo, out):
             dest.write_text(pages[path])
             facts.append(f"Page: {name}/pages/{path}")
 
-        # Only a new integration is held to the requirements, so that fixing
-        # a typo on an existing page never fails.
-        new = not added.isdisjoint(paths)
-        results = []
-        if new:
-            fix = "Add a link to a demo video to the PR description."
-            results.append(("Demo video link", demo, fix))
-            badged = all(BADGE in pages[p] for p in paths if p in added)
-            fix = "Add the `<CommunityMaintained />` badge to the page, as other community pages do."
-            results.append(("Community maintained badge", badged, fix))
+        fix = "Add a link to a demo video to the PR description."
+        results = [("Demo video link", demo, fix)]
+        badged = all(BADGE in pages[p] for p in paths)
+        fix = "Add the `<CommunityMaintained />` badge to the page, as other community pages do."
+        results.append(("Community maintained badge", badged, fix))
         if REPO_URL.match(url) and clone(url, out / name / "source"):
             facts.append(f"Source: {name}/source/")
             results += repo_checks(out / name / "source", latest)
@@ -329,7 +337,7 @@ def collect(pr_number, repo, out):
             results.append(("Repository can be cloned from GitHub or GitLab", False, fix))
         results += package_checks("\n".join(pages[p] for p in paths), latest)
         for label, ok, fix in results:
-            required = new and fix is not None
+            required = fix is not None
             status = "pass" if ok else "FAIL (required)" if required else "FAIL"
             facts.append(f"- {status}: {one_line(label)}")
             if required and not ok:

@@ -97,6 +97,23 @@ class Clone(unittest.TestCase):
             self.assertFalse((dest / "CLAUDE.md").exists())
 
 
+class NewPages(unittest.TestCase):
+    FILES = [
+        {"filename": "a.mdx", "status": "added"},
+        {"filename": "b.mdx", "status": "modified"},
+        {"filename": "c.png", "status": "added"},
+    ]
+
+    def test_only_added_pages(self):
+        self.assertEqual(review.added_pages(self.FILES, "main", lambda path: True), ["a.mdx"])
+
+    def test_a_holding_branch_sync_adds_nothing_new(self):
+        self.assertEqual(review.added_pages(self.FILES, "next/pipecat", lambda path: True), [])
+        self.assertEqual(
+            review.added_pages(self.FILES, "next/pipecat", lambda path: False), ["a.mdx"]
+        )
+
+
 class InstallCommands(unittest.TestCase):
     def test_plain_and_extra_names(self):
         page = '```bash\nuv add pipecat-foo\n```\n`uv add "floe-guard[pipecat]"`'
