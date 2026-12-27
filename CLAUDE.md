@@ -40,8 +40,13 @@ node scripts/check-imports.mjs [--pipecat PATH]
 # (also runs in CI). Maintainer guide: scripts/check-reference.md
 python3 scripts/check-reference.py [--pipecat PATH]
 
-# The reference checker's own tests (also run in CI when it changes)
+# Tests for the scripts in scripts/ (also run in CI when they change)
 python3 -m unittest discover -s scripts/tests
+
+# Collect what a community integration review needs. CI runs this and then an
+# agent with scripts/review-integration.md on every PR that touches a community
+# page (.github/workflows/review-integration.yml), and comments on the PR.
+python3 scripts/review-integration.py --pr NUMBER --out DIR
 
 # Regenerate llms.txt (tiered index) and llms-full.txt (full content dump)
 # after adding, moving, retitling, or editing pages
