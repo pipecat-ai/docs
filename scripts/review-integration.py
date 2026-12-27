@@ -164,8 +164,11 @@ def clone(url, dest):
                 dirs.remove(name)
         for name in files:
             path = Path(root) / name
-            if name.lower() in AGENT_FILES or path.stat().st_size > MAX_FILE_BYTES:
+            if name.lower() in AGENT_FILES:
                 path.unlink()
+            elif path.stat().st_size > MAX_FILE_BYTES:
+                # Keep the name, or the reviewer reports the file as missing.
+                path.write_text("This file exists but is too large to include here.\n")
     return True
 
 
@@ -287,7 +290,7 @@ def collect(pr_number, repo, out):
     facts = [f"# Scripted checks for PR #{pr_number}", ""]
     facts.append(f"Latest pipecat-ai on PyPI: {latest or 'unknown'}")
     demo = any(has_video(text) for text in said)
-    facts.append(f"Demo video link from the author (see pr.md): {'found' if demo else 'MISSING'}")
+    facts.append(f"Demo video link from the author: {'found' if demo else 'MISSING'}")
     failures = []
     docs_json = next((f for f in files if f["filename"] == "docs.json"), {})
     if re.search(r'(?m)^\+\s*"source":', docs_json.get("patch", "")):
