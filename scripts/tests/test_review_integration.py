@@ -25,6 +25,17 @@ class VersionCap(unittest.TestCase):
         self.assertFalse(review.excludes("pipecat-ai~=1.18", "1.19.0"))
 
 
+class DemoVideo(unittest.TestCase):
+    def test_uploads_and_video_links_count(self):
+        self.assertTrue(review.has_video("https://github.com/user-attachments/assets/abc"))
+        self.assertTrue(review.has_video("[demo](https://youtu.be/abc)"))
+
+    def test_uploaded_images_do_not_count(self):
+        url = "https://github.com/user-attachments/assets/abc"
+        self.assertFalse(review.has_video(f'<img width="10" src="{url}" />'))
+        self.assertFalse(review.has_video(f"![screenshot]({url})"))
+
+
 class InstallCommands(unittest.TestCase):
     def test_plain_and_extra_names(self):
         page = '```bash\nuv add pipecat-foo\n```\n`uv add "floe-guard[pipecat]"`'

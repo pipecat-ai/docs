@@ -38,6 +38,8 @@ VIDEO = re.compile(
     re.I,
 )
 INSTALL = re.compile(r"(?:uv add|pip install)\s+([\"']?)([^\n`|]+)")
+# GitHub serves uploaded images and videos from the same URLs.
+IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>", re.I)
 # Files that would be read as instructions by the reviewing agent.
 AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", ".claude", ".mcp.json"}
 
@@ -69,6 +71,10 @@ def excludes(requirement, version):
         if op == "~=" and (left < right or current[: len(parts) - 1] != parts[:-1]):
             return True
     return False
+
+
+def has_video(text):
+    return bool(VIDEO.search(IMAGE.sub("", text)))
 
 
 def pypi_names(page):
@@ -208,7 +214,13 @@ def collect(pr_number, repo, out):
         groups.setdefault(match[1] if match else "", []).append(path)
 
     out.mkdir(parents=True, exist_ok=True)
-    (out / "pr.md").write_text(f"# {pr['title']}\n\n{pr['body'] or ''}\n")
+    comments = gh_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
+    said = [pr["body"] or ""] + [
+        c["body"] or "" for c in comments if c["user"]["login"] == pr["user"]["login"]
+    ]
+    (out / "pr.md").write_text(
+        f"# {pr['title']}\n\n" + "\n\n## Comment from the author\n\n".join(said) + "\n"
+    )
 
     # The table rows and navigation entry, which aren't among the page files.
     (out / "changes.diff").write_text(
@@ -224,8 +236,8 @@ def collect(pr_number, repo, out):
 
     facts = [f"# Scripted checks for PR #{pr_number}", ""]
     facts.append(f"Latest pipecat-ai on PyPI: {latest or 'unknown'}")
-    demo = "found" if VIDEO.search(pr["body"] or "") else "MISSING"
-    facts.append(f"Demo video link in the PR description: {demo}")
+    demo = "found" if any(has_video(text) for text in said) else "MISSING"
+    facts.append(f"Demo video link from the author (see pr.md): {demo}")
     docs_json = next((f for f in files if f["filename"] == "docs.json"), {})
     if re.search(r'(?m)^\+\s*"source":', docs_json.get("patch", "")):
         facts.append("docs.json adds a redirect. A new page doesn't need one.")
