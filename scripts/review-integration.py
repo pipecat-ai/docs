@@ -287,7 +287,7 @@ def collect(pr_number, repo, out):
     facts = [f"# Scripted checks for PR #{pr_number}", ""]
     facts.append(f"Latest pipecat-ai on PyPI: {latest or 'unknown'}")
     demo = any(has_video(text) for text in said)
-    facts.append(f"Demo video link from the author (see pr.md): {'found' if demo else 'MISSING'}")
+    facts.append(f"Demo video link from the author: {'found' if demo else 'MISSING'}")
     failures = []
     docs_json = next((f for f in files if f["filename"] == "docs.json"), {})
     if re.search(r'(?m)^\+\s*"source":', docs_json.get("patch", "")):
