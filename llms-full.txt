@@ -93570,8 +93570,8 @@ agents via a single `FrameProcessor`: `ClaudeMemMemoryService`. It runs after
 the user context aggregator and before the LLM service.
 
 - **`mode="local"` (default):** Zero daemon and zero API key. Uses Python's
-  standard-library `sqlite3` scoped by `project`, `user_id`, and `session_id`
-  with revision-ordered decision recall and explicit observation lookup.
+  standard-library `sqlite3` with FTS5, revision-ordered decision recall, and
+  optional caller-provided embeddings (`embed_fn`).
 - **`mode="worker"` (optional):** Connects to a local
   [Claude-Mem](https://github.com/thedotmack/claude-mem) HTTP worker
   (`http://127.0.0.1:37777`) using Pipecat's bundled `aiohttp`.
@@ -93602,7 +93602,8 @@ the user context aggregator and before the LLM service.
 
 ## Installation
 
-This is a community-maintained package distributed separately from `pipecat-ai`:
+This is a community-maintained package distributed separately from `pipecat-ai`
+(`0.1.1` on PyPI):
 
 ```bash
 uv add pipecat-claude-mem
@@ -93628,12 +93629,17 @@ Inserted **after** the user context aggregator and **before** the LLM service.
 </ParamField>
 
 <ParamField path="user_id" type="str | None" default="None">
-  Optional caller identifier enabling cross-session recall within a project.
+  Optional caller identifier for cross-session recall within a project in
+  `mode="local"`. In `mode="worker"`, sent only as a query parameter and save
+  metadata hint (see [Isolation & Limits](#isolation--limits)).
 </ParamField>
 
 <ParamField path="session_id" type="str | None" default="None">
-  Optional session or call identifier. Isolates local queries automatically when
-  `user_id` is omitted.
+  Optional session or call identifier. In `mode="local"`, isolates queries
+  automatically when `user_id` is omitted (or when `scope_to_session=True`). If
+  both `user_id` and `session_id` are omitted, all local callers in the same
+  `project` share memories. In `mode="worker"`, sent only as a query parameter
+  and save metadata hint.
 </ParamField>
 
 <ParamField path="mode" type='"local" | "worker"' default='"local"'>
@@ -93656,6 +93662,16 @@ Inserted **after** the user context aggregator and **before** the LLM service.
 </ParamField>
 
 <ParamField
+  path="embed_fn"
+  type="Callable[[Sequence[str]], Sequence[Sequence[float]]] | None"
+  default="None"
+>
+  Optional batch embedding callback used during local hybrid retrieval
+  (`mode="local"`). When omitted, local retrieval uses FTS5 and built-in English
+  software-engineering concept matching.
+</ParamField>
+
+<ParamField
   path="params"
   type="ClaudeMemMemoryService.InputParams | None"
   default="None"
@@ -93665,17 +93681,19 @@ Inserted **after** the user context aggregator and **before** the LLM service.
 
 ### `InputParams`
 
-| Parameter                         | Type    | Default | Description                                                                          |
-| --------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------ |
-| `recall_limit`                    | `int`   | `3`     | Maximum number of memories injected per turn (`1`–`20`).                             |
-| `recall_timeout_secs`             | `float` | `0.35`  | Per-turn latency budget in seconds; fails open on timeout or error.                  |
-| `store_timeout_secs`              | `float` | `2.0`   | Timeout in seconds for background or explicit worker saves.                          |
-| `max_context_chars`               | `int`   | `1500`  | Character cap on the injected untrusted memory context block.                        |
-| `capture_turns`                   | `bool`  | `False` | Opt-in background capture of permitted user turns via `create_task()`.               |
-| `add_as_system_message`           | `bool`  | `True`  | Inject as a `developer` message (`True`) or `user` message (`False`).                |
-| `position`                        | `int`   | `1`     | Insertion index in LLM context messages (clamped to `[0, len(messages)]`).           |
-| `scope_to_session`                | `bool`  | `False` | Restrict local queries to `session_id` even when `user_id` is also supplied.         |
-| `replace_previous_memory_message` | `bool`  | `True`  | Replace prior injected Claude-Mem context blocks on subsequent turns.                |
+| Parameter                         | Type    | Default | Description                                                                                            |
+| --------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------------------ |
+| `recall_limit`                    | `int`   | `3`     | Maximum number of memories injected per turn (`1`–`20`).                                               |
+| `recall_timeout_secs`             | `float` | `0.35`  | Per-turn latency budget in seconds; fails open on timeout or error.                                    |
+| `store_timeout_secs`              | `float` | `2.0`   | Timeout in seconds for background or explicit worker saves.                                            |
+| `max_context_chars`               | `int`   | `1500`  | Character cap on the injected untrusted memory context block (`100`–`16000`).                          |
+| `capture_turns`                   | `bool`  | `False` | Opt-in background capture of permitted user turns via `create_task()`.                                 |
+| `add_as_system_message`           | `bool`  | `True`  | Inject as a `developer` message (`True`) or `user` message (`False`).                                  |
+| `position`                        | `int`   | `1`     | Insertion index in LLM context messages (clamped to `[0, len(messages)]`).                             |
+| `system_prompt`                   | `str`   | *(untrusted-reference header)* | Framing header labeling recalled memories as untrusted historical reference data. |
+| `scope_to_session`                | `bool`  | `False` | Restrict local queries to `session_id` even when `user_id` is also supplied.                           |
+| `replace_previous_memory_message` | `bool`  | `True`  | Replace prior injected Claude-Mem context blocks on subsequent turns.                                  |
+| `two_step_prior`                  | `bool`  | `False` | Bypass the single-step decision shortcut in `mode="local"` to run full hybrid and prior-chain recall.  |
 
 ## Usage
 
@@ -93719,34 +93737,37 @@ greetings and `await memory.add_memory(...)` to record explicit decisions or
 observations. A complete runnable example is available at
 `examples/rag-claude-mem.py` in the package repository.
 
-## Benchmark Comparison vs. Mem0 (Sealed Held-Out Evaluation)
+## Isolation & Limits
 
-In a sealed, unseen held-out Long-History Stress Test (`seed=20261222`, 64 notes per
-workspace across 4 paired workspaces = 256 notes total, 72 unseen questions across
-direct lookups, paraphrases, free-form notes, 4–5 step revision chains, prior
-decisions, and cross-project isolation, evaluated with `gemini-2.5-flash` at
-`temperature=0`), Claude-Mem Hybrid retrieval was compared against a vector-only
-`Mem0` retrieval proxy (without write-time LLM consolidation):
+### Memory Isolation
 
-| System | Overall Accuracy | Recall@3 | Context Purity | Stale / Cross Leaks | Current (4–5 Revs) | Prior Decision | Isolation |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Claude-Mem Hybrid** | **60/72 (83.3%)** | **87.5%** | **65.3%** | **4** | **8/12** | **12/12** | **12/12** |
-| **Pipecat (`Mem0` vector proxy)** | 56/72 (77.8%) | 86.1% | 44.4% | 6 | 7/12 | 9/12 | 12/12 |
+- **Worker mode (`mode="worker"`):** Isolates by `project` only. `user_id` and
+  `session_id` are forwarded as HTTP query parameters and save metadata hints,
+  and returned results are not verified against them client-side. Unless your
+  worker filters on `user_id`/`session_id`, callers sharing a `project` can
+  receive each other's memories—use a distinct `project` per isolated tenant or
+  use `mode="local"` for caller-level scoping.
+- **Local mode (`mode="local"`):** Filters SQLite queries by `project` and
+  `user_id` (and by `session_id` when `user_id` is omitted or
+  `scope_to_session=True`). If both `user_id` and `session_id` are omitted, all
+  local callers in the same `project` share memories.
 
-- **Where Claude-Mem improves on vector-only recall:** Grouping revisions per subject
-  lifted prior-decision recall to `12/12` (vs. `9/12`), improved context purity
-  by `+20.9` percentage points (`65.3%` vs. `44.4%`), and reduced stale leakage
-  (`4` vs. `6`) while using fewer prompt tokens (`10,975` vs. `11,850`).
-- **Disclosure & tradeoffs:** Production Mem0 also offers an optional LLM write-time
-  consolidation pass (not exercised in the zero-write-cost vector proxy above). On
-  unseen update phrasing outside its structured patterns, Claude-Mem can miss the
-  newest revision (`8/12` current vs. `7/12`), and both approaches tied at `6/12`
-  on unstructured bare-command free-form notes.
+### Local-Mode Parsing & Capture Limits
+
+- **Conservative turn capture:** When `capture_turns=True`, background turn
+  capture silently skips non-ASCII or non-printable text, text longer than `512`
+  characters, and text matching restricted terms or symbols (including words
+  such as `"address"`, `"account"`, `"don't"`, and `"never"`, as well as
+  credential/PII markers).
+- **Domain focus:** Built-in decision parsing and zero-daemon synonym matching
+  (`embed_fn=None`) are English and software-engineering oriented. Provide a
+  custom `embed_fn` or store explicit observations with `add_memory(...)` for
+  other languages or domains.
 
 ## Compatibility
 
-Tested with Pipecat v1.19.0. See the repository's changelog for the latest
-tested version.
+Published as `pipecat-claude-mem` `0.1.1` on PyPI and tested with Pipecat
+v1.19.0. See the repository's changelog for the latest tested version.
 
 # Harny Memory
 Source: https://docs.pipecat.ai/api-reference/server/services/memory/harny.md
