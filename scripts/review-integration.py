@@ -164,8 +164,11 @@ def clone(url, dest):
                 dirs.remove(name)
         for name in files:
             path = Path(root) / name
-            if name.lower() in AGENT_FILES or path.stat().st_size > MAX_FILE_BYTES:
+            if name.lower() in AGENT_FILES:
                 path.unlink()
+            elif path.stat().st_size > MAX_FILE_BYTES:
+                # Keep the name, or the reviewer reports the file as missing.
+                path.write_text("This file exists but is too large to include here.\n")
     return True
 
 
