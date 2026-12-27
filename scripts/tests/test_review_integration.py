@@ -1,4 +1,5 @@
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -34,6 +35,29 @@ class DemoVideo(unittest.TestCase):
         url = "https://github.com/user-attachments/assets/abc"
         self.assertFalse(review.has_video(f'<img width="10" src="{url}" />'))
         self.assertFalse(review.has_video(f"![screenshot]({url})"))
+
+
+class Requirements(unittest.TestCase):
+    def fixes(self, files):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in files.items():
+                path = Path(directory) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            results = review.repo_checks(Path(directory), "1.19.0")
+        return [label for label, ok, fix in results if fix and not ok]
+
+    def test_license_and_readme_are_required(self):
+        self.assertEqual(self.fixes({}), ["License file", "README"])
+
+    def test_guesses_from_filenames_are_not(self):
+        self.assertEqual(self.fixes({"LICENSE": "", "README.md": ""}), [])
+
+    def test_only_the_root_project_can_fail_on_its_pipecat_cap(self):
+        project = '[project]\ndependencies = ["pipecat-ai<1.19"]\n'
+        files = {"LICENSE": "", "README.md": "", "examples/pyproject.toml": project}
+        self.assertEqual(self.fixes(files), [])
+        self.assertEqual(len(self.fixes({**files, "pyproject.toml": project})), 1)
 
 
 class InstallCommands(unittest.TestCase):

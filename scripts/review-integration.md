@@ -50,8 +50,12 @@ one. CI already checks links, formatting of metadata and `llms.txt`.
 
 ## Severity
 
+Each `FAIL (required)` line in `facts.md`, and a missing demo video, fails a CI
+check on the PR. List every one of them under Required.
+
 - **Required:** a reader would hit a failure or be harmed, the page misleads, or
-  there's no demo video that counts.
+  there's no demo video that counts, or a scripted check says
+  `FAIL (required)`.
 - **Smaller fix:** a real but lesser problem, such as a missing required file or
   a wrong default.
 - Leave out style preferences and anything you wouldn't hold a PR for or ask the

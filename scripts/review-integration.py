@@ -6,6 +6,9 @@ pages, the PR description, a shallow copy of each integration's source, and
 `facts.md` with the results of the checks that need no judgment. The reviewing
 agent (see scripts/review-integration.md) reads that directory and nothing else.
 
+With --check it also exits 1 when a new integration is missing one of the hard
+requirements, which is what .github/workflows/check-integration.yml reports.
+
 Everything collected comes from contributors, so nothing here is ever executed.
 
     python3 scripts/review-integration.py --pr 2139 --out _review
@@ -142,22 +145,27 @@ def clone(url, dest):
 
 
 def repo_checks(root, latest):
+    """(label, ok, fix) per check. Only those with a fix can fail the CI check."""
     files = [p.relative_to(root).as_posix().lower() for p in root.rglob("*") if p.is_file()]
 
     def has(pattern):
         return any(re.search(pattern, f) for f in files)
 
+    # The last two go by filename, too rough to fail anyone on.
     results = [
-        ("License file", has(r"(^|/)(license|copying)")),
-        ("README", has(r"^readme")),
-        ("Example script", has(r"(example|demo|(^|/)(bot|foundational)\.py).*\.py$|^bot\.py$")),
-        ("Changelog", has(r"(^|/)(changelog|changes|history)")),
+        (
+            "License file",
+            has(r"(^|/)(license|copying)"),
+            "Add a LICENSE file to your repository.",
+        ),
+        ("README", has(r"^readme"), "Add a README to the root of your repository."),
+        ("Example script", has(r"(example|demo|(^|/)(bot|foundational)\.py).*\.py$|^bot\.py$"), None),
+        ("Changelog", has(r"(^|/)(changelog|changes|history)"), None),
     ]
     readme = next((p for p in root.iterdir() if p.name.lower().startswith("readme")), None)
     text = readme.read_text(errors="replace") if readme and readme.is_file() else ""
-    results.append(
-        ("README names a tested Pipecat version", bool(re.search(r"(?i)pipecat.{0,40}?\d+\.\d+", text)))
-    )
+    tested = bool(re.search(r"(?i)pipecat.{0,40}?\d+\.\d+", text))
+    results.append(("README names a tested Pipecat version", tested, None))
     for project in sorted(root.rglob("pyproject.toml"))[:5]:
         try:
             deps = tomllib.loads(project.read_text()).get("project", {}).get("dependencies", [])
@@ -166,8 +174,10 @@ def repo_checks(root, latest):
         for dep in deps:
             if re.match(r"(?i)pipecat-ai\b", dep) and latest:
                 where = project.relative_to(root).as_posix()
+                # A nested pyproject.toml may only belong to an example.
+                fix = f"Allow Pipecat {latest} in {where}." if where == "pyproject.toml" else None
                 results.append(
-                    (f"`{dep}` in {where} allows Pipecat {latest}", not excludes(dep, latest))
+                    (f"`{dep}` in {where} allows Pipecat {latest}", not excludes(dep, latest), fix)
                 )
     return results
 
@@ -177,16 +187,27 @@ def package_checks(page, latest):
     for name in pypi_names(page):
         record = pypi(name)
         if record is None:
-            results.append((f"Could check `{name}` on PyPI", False))
+            results.append((f"Could check `{name}` on PyPI", False, None))
             continue
-        results.append((f"`{name}` is on PyPI", bool(record)))
+        fix = f"Publish `{name}` to PyPI, or change the install command on the page."
+        results.append((f"`{name}` is on PyPI", bool(record), fix))
         if record and latest:
             for dep in record["info"]["requires_dist"] or []:
                 if re.match(r"(?i)pipecat-ai\b", dep) and "extra ==" not in dep:
+                    fix = f"Release a version of `{name}` that allows Pipecat {latest}."
                     results.append(
-                        (f"Published `{name}` (`{dep}`) allows Pipecat {latest}", not excludes(dep, latest))
+                        (
+                            f"Published `{name}` (`{dep}`) allows Pipecat {latest}",
+                            not excludes(dep, latest),
+                            fix,
+                        )
                     )
     return results
+
+
+def one_line(text):
+    """Contributor text with no line breaks, so it can't pose as more output."""
+    return " ".join(text.split())
 
 
 def collect(pr_number, repo, out):
@@ -195,7 +216,7 @@ def collect(pr_number, repo, out):
     head_repo = (pr["head"]["repo"] or pr["base"]["repo"])["full_name"]
     head = pr["head"]["sha"]
 
-    pages = {}
+    pages, added = {}, set()
     for item in files:
         path = item["filename"]
         if not path.endswith(".mdx") or item["status"] == "removed":
@@ -204,9 +225,11 @@ def collect(pr_number, repo, out):
         text = base64.b64decode(blob["content"]).decode(errors="replace")
         if BADGE in text:
             pages[path] = text
+            if item["status"] == "added":
+                added.add(path)
 
     if not pages or len(pages) > BULK_EDIT:
-        return 0
+        return 0, []
 
     groups = {}
     for path, text in pages.items():
@@ -236,8 +259,9 @@ def collect(pr_number, repo, out):
 
     facts = [f"# Scripted checks for PR #{pr_number}", ""]
     facts.append(f"Latest pipecat-ai on PyPI: {latest or 'unknown'}")
-    demo = "found" if any(has_video(text) for text in said) else "MISSING"
-    facts.append(f"Demo video link from the author (see pr.md): {demo}")
+    demo = any(has_video(text) for text in said)
+    facts.append(f"Demo video link from the author (see pr.md): {'found' if demo else 'MISSING'}")
+    failures = []
     docs_json = next((f for f in files if f["filename"] == "docs.json"), {})
     if re.search(r'(?m)^\+\s*"source":', docs_json.get("patch", "")):
         facts.append("docs.json adds a redirect. A new page doesn't need one.")
@@ -254,17 +278,49 @@ def collect(pr_number, repo, out):
             dest.write_text(pages[path])
             facts.append(f"Page: {name}/pages/{path}")
 
+        # Only a new integration is held to the requirements, so that fixing
+        # a typo on an existing page never fails.
+        new = not added.isdisjoint(paths)
         results = []
+        if new:
+            fix = "Add a link to a demo video to the PR description."
+            results.append(("Demo video link", demo, fix))
         if REPO_URL.match(url) and clone(url, out / name / "source"):
             facts.append(f"Source: {name}/source/")
             results += repo_checks(out / name / "source", latest)
         else:
-            results.append(("Repository can be cloned from GitHub or GitLab", False))
+            fix = (
+                "Set `repo` on the page to your public GitHub or GitLab repository. "
+                "If it's already right, ask a maintainer to rerun this check."
+            )
+            results.append(("Repository can be cloned from GitHub or GitLab", False, fix))
         results += package_checks("\n".join(pages[p] for p in paths), latest)
-        facts += [f"- {'pass' if ok else 'FAIL'}: {label}" for label, ok in results]
+        for label, ok, fix in results:
+            required = new and fix is not None
+            status = "pass" if ok else "FAIL (required)" if required else "FAIL"
+            facts.append(f"- {status}: {one_line(label)}")
+            if required and not ok:
+                failures.append((one_line(label), one_line(fix)))
 
     (out / "facts.md").write_text("\n".join(facts) + "\n")
-    return min(len(groups), MAX_INTEGRATIONS)
+    return min(len(groups), MAX_INTEGRATIONS), failures
+
+
+def report(failures):
+    """Say what's missing in the log, as annotations, and in the run summary."""
+    for label, fix in failures:
+        print(f"::error title=Community integration::{fix} (failed: {label})")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        lines = ["## Missing requirements", ""]
+        lines += [f"- **{fix}** Failed: {label}" for label, fix in failures]
+        lines += [
+            "",
+            "Editing the PR description or pushing to the PR reruns this check. After a "
+            "fix made only in your own repository, ask a maintainer to rerun it.",
+        ]
+        with open(summary, "a") as handle:
+            handle.write("\n".join(lines) + "\n")
 
 
 def main():
@@ -272,15 +328,19 @@ def main():
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--repo", default="pipecat-ai/docs")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--check", action="store_true", help="exit 1 on a missing requirement")
     args = parser.parse_args()
 
     if args.out.exists() and any(args.out.iterdir()):
         sys.exit(f"{args.out} is not empty")
-    count = collect(args.pr, args.repo, args.out)
+    count, failures = collect(args.pr, args.repo, args.out)
     print(f"{count} community integration(s) to review")
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
             handle.write(f"count={count}\n")
+    if args.check and failures:
+        report(failures)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
