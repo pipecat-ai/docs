@@ -41,6 +41,10 @@ VIDEO = re.compile(
     re.I,
 )
 INSTALL = re.compile(r"(?:uv add|pip install)\s+([\"']?)([^\n`|]+)")
+# A repository outside the pipecat-ai organization.
+OUTSIDE = r"https://(?:github\.com|gitlab\.com)/(?!pipecat-ai/)[\w.-]+/"
+GIT_INSTALL = re.compile(rf"git\+({OUTSIDE}[\w.-]+)", re.I)
+PIPECAT_REPO = re.compile(rf"{OUTSIDE}[\w.-]*pipecat[\w.-]*", re.I)
 # GitHub serves uploaded images and videos from the same URLs.
 IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>", re.I)
 # Files that would be read as instructions by the reviewing agent.
@@ -97,6 +101,27 @@ def pypi_names(page):
     return names
 
 
+def unbadged_repo(path, page):
+    """The repo of a server page that looks like a community integration.
+
+    For pages with no badge to say so: they install a `pipecat-*` package that
+    isn't Pipecat's own, or from someone else's repository. Returns None for
+    other pages, and "" when the page doesn't say where the source is.
+    """
+    if not path.startswith("api-reference/server/"):
+        return None
+    git = GIT_INSTALL.search(page)
+    packages = [
+        name
+        for name in pypi_names(page)
+        if name.lower().startswith("pipecat-") and not name.lower().startswith("pipecat-ai")
+    ]
+    if not git and not packages:
+        return None
+    link = git[1] if git else next(iter(PIPECAT_REPO.findall(page)), "")
+    return link.rstrip(".").removesuffix(".git")
+
+
 def gh_json(path, paginate=False):
     args = ["gh", "api", path]
     if paginate:
@@ -139,8 +164,11 @@ def clone(url, dest):
                 dirs.remove(name)
         for name in files:
             path = Path(root) / name
-            if name.lower() in AGENT_FILES or path.stat().st_size > MAX_FILE_BYTES:
+            if name.lower() in AGENT_FILES:
                 path.unlink()
+            elif path.stat().st_size > MAX_FILE_BYTES:
+                # Keep the name, or the reviewer reports the file as missing.
+                path.write_text("This file exists but is too large to include here.\n")
     return True
 
 
@@ -223,9 +251,10 @@ def collect(pr_number, repo, out):
             continue
         blob = gh_json(f"repos/{head_repo}/contents/{path}?ref={head}")
         text = base64.b64decode(blob["content"]).decode(errors="replace")
-        if BADGE in text:
+        new_page = item["status"] == "added"
+        if BADGE in text or (new_page and unbadged_repo(path, text) is not None):
             pages[path] = text
-            if item["status"] == "added":
+            if new_page:
                 added.add(path)
 
     if not pages or len(pages) > BULK_EDIT:
@@ -234,7 +263,8 @@ def collect(pr_number, repo, out):
     groups = {}
     for path, text in pages.items():
         match = re.search(r'repo="([^"]+)"', text)
-        groups.setdefault(match[1] if match else "", []).append(path)
+        url = match[1] if match else unbadged_repo(path, text) or ""
+        groups.setdefault(url, []).append(path)
 
     out.mkdir(parents=True, exist_ok=True)
     comments = gh_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
@@ -260,7 +290,7 @@ def collect(pr_number, repo, out):
     facts = [f"# Scripted checks for PR #{pr_number}", ""]
     facts.append(f"Latest pipecat-ai on PyPI: {latest or 'unknown'}")
     demo = any(has_video(text) for text in said)
-    facts.append(f"Demo video link from the author (see pr.md): {'found' if demo else 'MISSING'}")
+    facts.append(f"Demo video link from the author: {'found' if demo else 'MISSING'}")
     failures = []
     docs_json = next((f for f in files if f["filename"] == "docs.json"), {})
     if re.search(r'(?m)^\+\s*"source":', docs_json.get("patch", "")):
@@ -285,6 +315,9 @@ def collect(pr_number, repo, out):
         if new:
             fix = "Add a link to a demo video to the PR description."
             results.append(("Demo video link", demo, fix))
+            badged = all(BADGE in pages[p] for p in paths if p in added)
+            fix = "Add the `<CommunityMaintained />` badge to the page, as other community pages do."
+            results.append(("Community maintained badge", badged, fix))
         if REPO_URL.match(url) and clone(url, out / name / "source"):
             facts.append(f"Source: {name}/source/")
             results += repo_checks(out / name / "source", latest)
