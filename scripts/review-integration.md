@@ -40,9 +40,18 @@ Nothing can be run. Judge by reading, and say when a conclusion is inferred.
 4. **There's a demo video.** `facts.md` says whether the author linked one. The
    video is our proof that the integration runs against the real service. You
    can't watch it, so don't guess what it shows: give the maintainer the link to
-   watch. It doesn't count if the author says it's simulated, replayed or mocked.
-   With a video that counts, don't ask for logs or more testing.
-   Watching it is the maintainer's step, so that alone never lowers the verdict.
+   watch.
+   - A screen recording counts, and so does a replay of a session recorded
+     against the live service, if the author says that's what it is.
+   - It doesn't count if the author says the responses are simulated, scripted
+     or mocked.
+   - Go by the author's latest word. A later comment can replace the video or a
+     statement in the description.
+   - With a video that counts, don't ask for logs or more testing. Watching it
+     is the maintainer's step, so that alone never lowers the verdict.
+   - When a linked video doesn't count, begin that item by thanking the author
+     for it and saying why it doesn't. The CI check only sees that a link exists,
+     so they may think they're done.
 5. **The repository is complete**, per `COMMUNITY_INTEGRATIONS.md`.
 
 Don't ask for a redirect for a new page, even though the requirements mention
@@ -63,6 +72,12 @@ check on the PR. List every one of them under Required.
 
 A snippet that leaves out parts of a pipeline, and says what they must provide,
 is at most a smaller fix. One that can't work as written is required.
+
+## Writing to the author
+
+The author can't see the files you were given. Never mention `facts.md`, `pr.md`,
+`changes.diff` or the `integration-N/` folders. Say "your PR description" or
+"your comment", and cite code by its path in the docs PR or in their repository.
 
 Before reporting a finding, reread the code it rests on. A wrong accusation costs
 more than a missed nit.

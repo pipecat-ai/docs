@@ -60,6 +60,27 @@ class Requirements(unittest.TestCase):
         self.assertEqual(len(self.fixes({**files, "pyproject.toml": project})), 1)
 
 
+class UnbadgedPages(unittest.TestCase):
+    PATH = "api-reference/server/services/stt/foo.mdx"
+
+    def test_outside_package_with_its_repo(self):
+        page = "uv add pipecat-foo\n[source](https://github.com/acme/pipecat-foo)."
+        self.assertEqual(
+            review.unbadged_repo(self.PATH, page), "https://github.com/acme/pipecat-foo"
+        )
+
+    def test_git_install(self):
+        page = "uv add git+https://github.com/acme/voice.git"
+        self.assertEqual(review.unbadged_repo(self.PATH, page), "https://github.com/acme/voice")
+
+    def test_first_party_pages_and_example_links_are_ignored(self):
+        page = 'uv add "pipecat-ai[foo]"\n[demo](https://github.com/acme/pipecat-demo)'
+        self.assertIsNone(review.unbadged_repo(self.PATH, page))
+
+    def test_only_server_reference_pages(self):
+        self.assertIsNone(review.unbadged_repo("pipecat/guide.mdx", "uv add pipecat-foo"))
+
+
 class InstallCommands(unittest.TestCase):
     def test_plain_and_extra_names(self):
         page = '```bash\nuv add pipecat-foo\n```\n`uv add "floe-guard[pipecat]"`'
