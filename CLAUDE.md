@@ -44,7 +44,7 @@ python3 scripts/check-reference.py [--pipecat PATH]
 python3 -m unittest discover -s scripts/tests
 
 # Collect what a community integration review needs. CI runs this and then an
-# agent with scripts/review-integration.md on every PR that touches a community
+# agent with scripts/review-integration.md on every PR that adds a community
 # page (.github/workflows/review-integration.yml), and comments on the PR.
 # Add --check to fail on a missing hard requirement, as check-integration.yml does.
 python3 scripts/review-integration.py --pr NUMBER --out DIR
