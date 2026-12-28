@@ -49,6 +49,13 @@ python3 -m unittest discover -s scripts/tests
 # Add --check to fail on a missing hard requirement, as check-integration.yml does.
 python3 scripts/review-integration.py --pr NUMBER --out DIR
 
+# Check that every listed community integration still installs and imports
+# (needs Docker). CI runs this monthly and opens a report issue
+# (.github/workflows/monthly-integrations.yml); the integration-followup skill
+# in .claude/skills acts on it.
+python3 scripts/check-integrations.py check --out DIR [--only NAME]
+python3 scripts/check-integrations.py report --results DIR/results.json
+
 # Regenerate llms.txt (tiered index) and llms-full.txt (full content dump)
 # after adding, moving, retitling, or editing pages
 # (CI fails if the checked-in files are stale)
