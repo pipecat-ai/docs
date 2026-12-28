@@ -5,8 +5,8 @@ searchable: false
 
 # AGENTS.md
 
-Instructions for coding agents working in this repository. `CLAUDE.md` only
-imports this file, so put changes here. Skills live in `.claude/skills`, with a
+Instructions for coding agents working in this repository. Don't add a
+`CLAUDE.md`: Claude Code reads this file only when there isn't one. Skills live in `.claude/skills`, with a
 symlink to each in `.agents/skills` for agents that look there.
 
 ## Project overview
