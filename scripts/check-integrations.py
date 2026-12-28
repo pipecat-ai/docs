@@ -378,7 +378,7 @@ def render(rows, counts, pipecat, today):
         f"on {today:%B %-d, %Y}: **{counts['ok']} pass**, {counts['total'] - counts['ok']} don't.",
         "",
         "A pass means the package installs and imports, not that the service works.",
-        "To act on this report, run `/integration-followup` in Claude Code from this repository.",
+        "To act on this report, run the `integration-followup` skill in Claude Code or Codex from this repository.",
     ]
     for key, title, about in SECTIONS:
         found = [r for r in rows if r["section"] == key]
