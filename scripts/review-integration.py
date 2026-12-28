@@ -83,6 +83,16 @@ def has_video(text):
     return bool(VIDEO.search(IMAGE.sub("", text)))
 
 
+def video_links(text):
+    """The demo video links in a description, to tell a new one from an old one."""
+    words = re.split(r"[\s()\[\]<>\"']+", IMAGE.sub("", text))
+    return {word.rstrip(".,;:!?") for word in words if VIDEO.search(word)}
+
+
+def adds_video(old, new):
+    return bool(video_links(new) - video_links(old))
+
+
 def pypi_names(page):
     """Package names a page tells the reader to install from PyPI."""
     names = []
@@ -366,11 +376,24 @@ def report(failures):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--pr", type=int, required=True)
+    task = parser.add_mutually_exclusive_group(required=True)
+    task.add_argument("--pr", type=int)
+    task.add_argument(
+        "--new-video",
+        action="store_true",
+        help="say whether NEW_BODY has a video link that OLD_BODY doesn't",
+    )
     parser.add_argument("--repo", default="pipecat-ai/docs")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--check", action="store_true", help="exit 1 on a missing requirement")
     args = parser.parse_args()
+
+    if args.new_video:
+        added = adds_video(os.environ.get("OLD_BODY", ""), os.environ.get("NEW_BODY", ""))
+        print(f"run={str(added).lower()}")
+        return
+    if not args.out:
+        parser.error("--pr needs --out")
 
     if args.out.exists() and any(args.out.iterdir()):
         sys.exit(f"{args.out} is not empty")

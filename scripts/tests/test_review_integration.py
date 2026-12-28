@@ -131,5 +131,22 @@ class InstallCommands(unittest.TestCase):
         self.assertEqual(review.pypi_names("Run `uv add pipecat-foo` first."), ["pipecat-foo"])
 
 
+class NewVideo(unittest.TestCase):
+    LOOM = "Demo: https://www.loom.com/share/abc."
+
+    def test_a_new_link(self):
+        self.assertTrue(review.adds_video("Demo coming soon", self.LOOM))
+        self.assertTrue(review.adds_video("", "[demo](https://youtu.be/x)"))
+
+    def test_a_replaced_link(self):
+        self.assertTrue(review.adds_video(self.LOOM, "Demo: https://www.loom.com/share/def"))
+
+    def test_other_edits(self):
+        self.assertFalse(review.adds_video(self.LOOM, self.LOOM + " Fixed a typo."))
+        self.assertFalse(review.adds_video(self.LOOM, f"<{self.LOOM[6:-1]}>"))
+        self.assertFalse(review.adds_video(self.LOOM, ""))
+        self.assertFalse(review.adds_video("", "![shot](https://github.com/user-attachments/assets/1)"))
+
+
 if __name__ == "__main__":
     unittest.main()

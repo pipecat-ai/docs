@@ -15,7 +15,7 @@ on:
     branches:
       - main
       - "next/**"
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     paths:
       - "api-reference/**/*.mdx"
       - "pipecat/**/*.mdx"
@@ -28,13 +28,49 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: review-integration-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: true
-
 jobs:
+  # An edited description is worth a new review only when it gains a demo video
+  # link. Every other event goes straight through.
+  gate:
+    if: >-
+      github.repository == 'pipecat-ai/docs' && !github.event.pull_request.draft
+      && (github.event.action != 'edited' || github.event.changes.body != null)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Checkout docs
+        if: github.event.action == 'edited'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The descriptions are contributor text: environment variables only,
+      # never interpolated into the script.
+      - name: Look for a new demo video link
+        id: decide
+        env:
+          ACTION: ${{ github.event.action }}
+          OLD_BODY: ${{ github.event.changes.body.from }}
+          NEW_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$ACTION" = "edited" ]; then
+            python3 scripts/review-integration.py --new-video | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   review:
-    if: github.repository == 'pipecat-ai/docs' && !github.event.pull_request.draft
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # On the job, not the workflow, so that only a run that will review can
+    # cancel a review in progress.
+    concurrency:
+      group: review-integration-${{ github.event.pull_request.number || inputs.pr_number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
