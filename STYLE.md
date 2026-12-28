@@ -6,7 +6,7 @@ them, people and automation alike.
 For anything this guide doesn't cover, follow the
 [Google developer documentation style guide](https://developers.google.com/style).
 Where the two differ, this guide wins. Frontmatter, navigation, and tooling
-rules live in [CLAUDE.md](CLAUDE.md) and are not repeated here.
+rules live in [AGENTS.md](AGENTS.md) and are not repeated here.
 
 The examples marked **Good** come from pages the maintainers hold up as models.
 The ones marked **Avoid** come from real edits that were later trimmed,

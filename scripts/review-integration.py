@@ -47,7 +47,7 @@ PIPECAT_REPO = re.compile(rf"{OUTSIDE}[\w.-]*pipecat[\w.-]*", re.I)
 # GitHub serves uploaded images and videos from the same URLs.
 IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>", re.I)
 # Files that would be read as instructions by the reviewing agent.
-AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", ".claude", ".mcp.json"}
+AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", ".claude", ".agents", ".codex", ".mcp.json"}
 
 
 def version_tuple(text):

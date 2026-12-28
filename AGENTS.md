@@ -3,7 +3,11 @@ noindex: true
 searchable: false
 ---
 
-# CLAUDE.md
+# AGENTS.md
+
+Instructions for coding agents working in this repository. Don't add a
+`CLAUDE.md`: Claude Code reads this file only when there isn't one. Skills live in `.claude/skills`, with a
+symlink to each in `.agents/skills` for agents that look there.
 
 ## Project overview
 
