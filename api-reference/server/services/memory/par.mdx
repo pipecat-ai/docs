@@ -14,7 +14,7 @@ import { CommunityMaintained } from "/snippets/community-maintained.mdx";
 
 ## Overview
 
-`ParMemoryProcessor` sends a participant's finalized questions to [Par](https://mokenlogic.com)
+`ParMemoryProcessor` sends matching final transcripts to [Par](https://mokenlogic.com)
 and returns answers with source message IDs. For example, if a caller changes a
 dinner plan by text between calls, you can ask for the current time or look up
 the original plan at an earlier time.
@@ -22,7 +22,7 @@ the original plan at an earlier time.
 ## Installation
 
 ```sh
-uv add git+https://github.com/mokenlogic/pipecat-par.git@bd69aa178913aafe24baf45e40261d0beaf97697
+uv add git+https://github.com/mokenlogic/pipecat-par.git@8ae894a9ff1f7e19c522da0b1717bf642a39e76e
 ```
 
 Requires Python 3.11 or later. Tested with Pipecat 1.19.0.
@@ -58,32 +58,57 @@ identity to select a tenant that the key can access.
 
 ## Usage
 
-Route memory questions to a dedicated pipeline. Your application supplies the
-STT processor, a result handler, and a coroutine that runs the pipeline.
+Use a dedicated memory question pipeline for one authenticated caller. The
+processor sends **every matching final transcript** to Par, including statements.
+Route only intended questions here. Keep each caller's audio separate before
+voice activity detection (VAD) and speech-to-text (STT).
+
+- **Participant ID.** Use Daily or LiveKit with `audio_in_enabled=True` and
+  `audio_in_user_tracks=True`. Match `participant_id` to the nonempty `user_id`
+  on this call's frames. Use a stable, authenticated `tenant_id` across calls.
+  Untagged audio from SmallWebRTC, Twilio WebSockets or a local input can produce
+  an empty ID. Those transcripts pass through without a lookup.
+- **Final transcript.** Use `VADProcessor` before a segmented STT service such as
+  `WhisperSTTService` or the non-realtime `OpenAISTTService`. The transcript itself
+  must carry `finalized=True`. A separate `TranscriptionFinalizedFrame` won’t
+  trigger a lookup.
+
+For the Daily and local Whisper combination, install the optional dependencies
+with `uv add "pipecat-ai[daily,whisper]"`. Supply the configured transport,
+STT service, result handler and pipeline runner.
 
 ```python
 import os
 
+from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat_par import ParMemory, ParMemoryProcessor
 
 
-async def run_questions(stt, handler, run_pipeline, tenant_id, participant_id):
+async def run_questions(transport, stt, handler, run_pipeline, tenant_id, participant_id):
     async with ParMemory(
         api_key=os.environ["PAR_API_KEY"], tenant_id=tenant_id
     ) as memory:
+        vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
         lookup = ParMemoryProcessor(memory=memory, user_id=participant_id)
-        await run_pipeline(Pipeline([stt, lookup, handler]))
+        await run_pipeline(Pipeline([transport.input(), vad, stt, lookup, handler]))
 ```
 
-The processor replaces each nonempty downstream `TranscriptionFrame` with a
-matching `user_id` and `finalized=True` with a `ParResultFrame`. Other frames
-pass through unchanged. An interruption cancels an in-flight lookup.
+Each matching nonempty downstream `TranscriptionFrame` is replaced by a
+`ParResultFrame` containing `input_frame_id` and `result`. Later processors
+receive the result in place of the transcript. Other frames pass through
+unchanged. To cancel an in-flight lookup, your application's turn handler
+must send an `InterruptionFrame`. VAD alone only marks speech boundaries.
 
 Read `frame.result.answer`, `frame.result.reason`, and `frame.result.source_ids`
 in your handler. If the answer is `None`, check the reason before speaking. For
 `fact_revoked`, report the cancellation. API errors also send an upstream
 `ErrorFrame` and set the result reason to `unavailable`.
+
+Check the answer before acting on it. A source ID identifies the note, but a
+cited answer can still miss the question. In the demo, a question about the
+venue returned the time.
 
 The processor never saves transcripts automatically. Use
 `await memory.remember(text, msg_id=message_id, timestamp=when)` to save a
