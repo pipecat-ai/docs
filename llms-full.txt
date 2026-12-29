@@ -44315,14 +44315,15 @@ LLMs receive text or audio based input and output a streaming text response.
 
 Memory services can be used to store and retrieve conversations.
 
-| Service                                                        | Setup                          | Maintainer |
-| -------------------------------------------------------------- | ------------------------------ | ---------- |
-| [mem0](/api-reference/server/services/memory/mem0)             | `uv add "pipecat-ai[mem0]"`    | Pipecat    |
-| [Harny](/api-reference/server/services/memory/harny)           | `uv add pipecat-harny`         | Community  |
-| [Memcode](/api-reference/server/services/memory/memcode)       | `uv add pipecat-memcode`       | Community  |
-| [MemorySync](/api-reference/server/services/memory/memorysync) | `uv add pipecat-memorysync`    | Community  |
-| [Ormem](/api-reference/server/services/memory/ormem)           | `uv add pipecat-ormem`         | Community  |
-| [Synap](/api-reference/server/services/memory/synap)           | `uv add maximem-synap-pipecat` | Community  |
+| Service                                                        | Setup                                                                                               | Maintainer |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ---------- |
+| [mem0](/api-reference/server/services/memory/mem0)             | `uv add "pipecat-ai[mem0]"`                                                                         | Pipecat    |
+| [Harny](/api-reference/server/services/memory/harny)           | `uv add pipecat-harny`                                                                              | Community  |
+| [Memcode](/api-reference/server/services/memory/memcode)       | `uv add pipecat-memcode`                                                                            | Community  |
+| [MemorySync](/api-reference/server/services/memory/memorysync) | `uv add pipecat-memorysync`                                                                         | Community  |
+| [Ormem](/api-reference/server/services/memory/ormem)           | `uv add pipecat-ormem`                                                                              | Community  |
+| [Par](/api-reference/server/services/memory/par)               | `uv add git+https://github.com/mokenlogic/pipecat-par.git@8ae894a9ff1f7e19c522da0b1717bf642a39e76e` | Community  |
+| [Synap](/api-reference/server/services/memory/synap)           | `uv add maximem-synap-pipecat`                                                                      | Community  |
 
 ## Perception
 
@@ -95914,6 +95915,115 @@ lost. A runnable two-call demo is in the repository: `examples/demo.py`.
 
 Tested with Pipecat v1.17.0. See the repository's changelog for the latest
 tested version.
+
+# Par Memory
+Source: https://docs.pipecat.ai/api-reference/server/services/memory/par.md
+
+Use ParMemoryProcessor to query a caller's personal memory across Pipecat calls, track changes of plan, and inspect source notes.
+
+## Overview
+
+`ParMemoryProcessor` sends matching final transcripts to [Par](https://mokenlogic.com)
+and returns answers with source message IDs. For example, if a caller changes a
+dinner plan by text between calls, you can ask for the current time or look up
+the original plan at an earlier time.
+
+## Installation
+
+```sh
+uv add git+https://github.com/mokenlogic/pipecat-par.git@8ae894a9ff1f7e19c522da0b1717bf642a39e76e
+```
+
+Requires Python 3.11 or later. Tested with Pipecat 1.19.0.
+
+## Prerequisites
+
+Create a [Par API key](https://mokenlogic.com/console/keys) and set
+`PAR_API_KEY` on your server. Use your application's authenticated caller
+identity to select a tenant that the key can access.
+
+## Configuration
+
+### `ParMemory`
+
+<ParamField path="api_key" type="str" required>
+  Par API key.
+</ParamField>
+
+<ParamField path="tenant_id" type="str" required>
+  Stable memory namespace for one caller across sessions.
+</ParamField>
+
+### `ParMemoryProcessor`
+
+<ParamField path="memory" type="ParMemory" required>
+  Open client for the caller. Keep its async context open until the pipeline
+  stops.
+</ParamField>
+
+<ParamField path="user_id" type="str" required>
+  Participant ID on transcription frames for this call.
+</ParamField>
+
+## Usage
+
+Use a dedicated memory question pipeline for one authenticated caller. The
+processor sends **every matching final transcript** to Par, including statements.
+Route only intended questions here. Keep each caller's audio separate before
+voice activity detection (VAD) and speech-to-text (STT).
+
+- **Participant ID.** Use Daily or LiveKit with `audio_in_enabled=True` and
+  `audio_in_user_tracks=True`. Match `participant_id` to the nonempty `user_id`
+  on this call's frames. Use a stable, authenticated `tenant_id` across calls.
+  Untagged audio from SmallWebRTC, Twilio WebSockets or a local input can produce
+  an empty ID. Those transcripts pass through without a lookup.
+- **Final transcript.** Use `VADProcessor` before a segmented STT service such as
+  `WhisperSTTService` or the non-realtime `OpenAISTTService`. The transcript itself
+  must carry `finalized=True`. A separate `TranscriptionFinalizedFrame` won’t
+  trigger a lookup.
+
+For the Daily and local Whisper combination, install the optional dependencies
+with `uv add "pipecat-ai[daily,whisper]"`. Supply the configured transport,
+STT service, result handler and pipeline runner.
+
+```python
+import os
+
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.audio.vad_processor import VADProcessor
+from pipecat_par import ParMemory, ParMemoryProcessor
+
+
+async def run_questions(transport, stt, handler, run_pipeline, tenant_id, participant_id):
+    async with ParMemory(
+        api_key=os.environ["PAR_API_KEY"], tenant_id=tenant_id
+    ) as memory:
+        vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
+        lookup = ParMemoryProcessor(memory=memory, user_id=participant_id)
+        await run_pipeline(Pipeline([transport.input(), vad, stt, lookup, handler]))
+```
+
+Each matching nonempty downstream `TranscriptionFrame` is replaced by a
+`ParResultFrame` containing `input_frame_id` and `result`. Later processors
+receive the result in place of the transcript. Other frames pass through
+unchanged. To cancel an in-flight lookup, your application's turn handler
+must send an `InterruptionFrame`. VAD alone only marks speech boundaries.
+
+Read `frame.result.answer`, `frame.result.reason`, and `frame.result.source_ids`
+in your handler. If the answer is `None`, check the reason before speaking. For
+`fact_revoked`, report the cancellation. API errors also send an upstream
+`ErrorFrame` and set the result reason to `unavailable`.
+
+Check the answer before acting on it. A source ID identifies the note, but a
+cited answer can still miss the question. In the demo, a question about the
+venue returned the time.
+
+The processor never saves transcripts automatically. Use
+`await memory.remember(text, msg_id=message_id, timestamp=when)` to save a
+confirmed change. Supply a stable message ID and the original ISO 8601 timestamp.
+To query an earlier state, call `await memory.verify(question, as_of=when)`
+with a UTC timestamp. See the [runnable example](https://github.com/mokenlogic/pipecat-par/blob/main/examples/change_of_plans.py).
 
 # Synap Memory
 Source: https://docs.pipecat.ai/api-reference/server/services/memory/synap.md
