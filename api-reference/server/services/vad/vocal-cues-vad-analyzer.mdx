@@ -1,0 +1,256 @@
+---
+title: "Vocal Cues VAD Gate"
+sidebarTitle: "Vocal Cues"
+description: "VocalCuesVADAnalyzer wraps any Pipecat VADAnalyzer with a streaming ONNX gate to suppress false barge-ins from coughs, sighs, and breaths."
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="Lumonopolis"
+  maintainerUrl="https://github.com/Lumonopolis"
+  repo="https://github.com/Lumonopolis/vocal-cues"
+/>
+
+## Overview
+
+`VocalCuesVADAnalyzer` wraps any Pipecat `VADAnalyzer` (such as
+[`SileroVADAnalyzer`](/api-reference/server/services/vad/silero-vad-analyzer))
+with a 4.3 MiB causal streaming ONNX classifier
+([`vocal-cues`](https://github.com/Lumonopolis/vocal-cues), Apache-2.0). It
+scores seven non-speech human vocalizations (`laughter`, `sigh`, `cough`,
+`throat_clearing`, `sneeze`, `sniff`, `breathing`) every 20 ms on CPU and
+returns `0.0` confidence while a suppressed cue is active so non-speech sounds
+do not interrupt the bot.
+
+By default, `laughter` is left unsuppressed so listeners can laugh without
+blocking barge-in, while coughs, sighs, throat clears, sneezes, sniffs, and
+breaths are gated out. Full evaluation tables, speech-retention measurements,
+and CPU benchmarks are in the repository's
+[`BENCHMARKS.md`](https://github.com/Lumonopolis/vocal-cues/blob/main/BENCHMARKS.md).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/Lumonopolis/vocal-cues"
+  >
+    Source code, benchmarks, and runnable examples for vocal-cues
+  </Card>
+  <Card
+    title="PyPI Package"
+    icon="cube"
+    href="https://pypi.org/project/vocal-cues/"
+  >
+    The `vocal-cues` package on PyPI
+  </Card>
+  <Card
+    title="Model Weights"
+    icon="brain"
+    href="https://huggingface.co/Lumonopolis/vocal-cues"
+  >
+    Apache-2.0 streaming ONNX checkpoints (INT8, FP16, FP32)
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`:
+
+```bash
+uv add vocal-cues
+```
+
+## Prerequisites
+
+- **No API key or GPU required.** On first construction, `VocalCuesVADAnalyzer`
+  downloads the 4.3 MiB INT8 ONNX checkpoint (`vocal_cues_streaming_int8.onnx`)
+  from Hugging Face and caches it locally via `huggingface_hub`. Pass a local
+  file path to `streaming_onnx_path` to run offline without network access.
+- **Audio sample rate.** `vocal-cues` resamples internally to 16 kHz mono for
+  cue classification, while the wrapped `base_vad` keeps its own sample-rate
+  requirements (for example, `8000` or `16000` Hz for `SileroVADAnalyzer`).
+
+## Configuration
+
+### VocalCuesVADAnalyzer
+
+Constructor parameters for `VocalCuesVADAnalyzer`:
+
+<ParamField path="base_vad" type="VADAnalyzer" required>
+  Underlying Pipecat `VADAnalyzer` instance to wrap (for example,
+  `SileroVADAnalyzer`).
+</ParamField>
+
+<ParamField
+  path="streaming_onnx_path"
+  type="str | Path | None"
+  default="None"
+>
+  Path to a local `vocal_cues_streaming_*.onnx` checkpoint. When `None`,
+  resolves and caches the default INT8 checkpoint automatically.
+</ParamField>
+
+<ParamField path="sample_rate" type="int | None" default="None">
+  Input audio sample rate in Hz. When `None`, inherits from `base_vad` or the
+  transport via `set_sample_rate()`.
+</ParamField>
+
+<ParamField path="params" type="VADParams | None" default="None">
+  Pipecat `VADParams` smoothing settings (`confidence`, `start_secs`,
+  `stop_secs`, `min_volume`). When `None`, inherits `base_vad.params`.
+</ParamField>
+
+<ParamField path="vad_threshold" type="float" default="0.5">
+  Base VAD confidence threshold above which non-speech cue gating is applied.
+</ParamField>
+
+<ParamField
+  path="cue_suppress_threshold"
+  type="float | None"
+  default="None"
+>
+  Optional uniform scalar threshold applied to all classes in
+  `suppress_classes`. When `None`, uses validation-calibrated per-class
+  thresholds (`0.03` for `cough`, `sniff`, `breathing`; `0.06` for `sigh`,
+  `throat_clearing`, `sneeze`).
+</ParamField>
+
+<ParamField
+  path="suppress_classes"
+  type="tuple[str, ...]"
+  default='("cough", "sigh", "throat_clearing", "sneeze", "sniff", "breathing")'
+>
+  Vocalization classes that suppress barge-in. Add `"laughter"` to gate
+  laughter as well.
+</ParamField>
+
+<ParamField path="history_frames" type="int" default="6">
+  Rolling window length in 20 ms frames used when `class_hangover_frames` is
+  `None`.
+</ParamField>
+
+<ParamField
+  path="class_thresholds"
+  type="dict[str, float] | None"
+  default="None"
+>
+  Optional per-class probability overrides keyed by class name.
+</ParamField>
+
+<ParamField
+  path="class_hangover_frames"
+  type="dict[str, int] | None"
+  default='{"laughter": 6, "sigh": 2, "cough": 6, "throat_clearing": 6, "sneeze": 6, "sniff": 6, "breathing": 2}'
+>
+  Per-class hangover lengths in 20 ms frames (120 ms on impulses, 40 ms on
+  sighs and breaths). Pass `None` to use `history_frames` uniformly.
+</ParamField>
+
+<ParamField
+  path="on_cue_suppressed"
+  type="Callable[[str, float, float], None] | None"
+  default="None"
+>
+  Optional callback invoked as `(cue_name, cue_prob, vad_prob)` whenever a
+  frame's VAD confidence is zeroed by the gate.
+</ParamField>
+
+### VocalCuesBargeInProcessor
+
+For pipelines where an upstream transport or processor already emits
+`UserStartedSpeakingFrame` / `VADUserStartedSpeakingFrame` alongside
+`InputAudioRawFrame`, `VocalCuesBargeInProcessor` filters those frames directly
+and re-emits a held turn-start frame if clean speech follows a suppressed cue.
+
+Accepts `streaming_onnx_path`, `cue_suppress_threshold`, `suppress_classes`,
+`history_frames`, `class_thresholds`, and `class_hangover_frames` with the same
+defaults as `VocalCuesVADAnalyzer`, plus:
+
+<ParamField path="recovery_chunks" type="int" default="4">
+  Consecutive clean, voiced audio chunks required before re-emitting a held
+  turn-start frame after a suppressed cue.
+</ParamField>
+
+<ParamField
+  path="on_cue_suppressed"
+  type="Callable[[str, float, Frame], None] | None"
+  default="None"
+>
+  Optional callback invoked as `(cue_name, cue_prob, frame)` when a turn start
+  is suppressed.
+</ParamField>
+
+## Usage
+
+Pass `VocalCuesVADAnalyzer` to `LLMUserAggregatorParams` via `vad_analyzer`,
+wrapping `SileroVADAnalyzer` (or another Pipecat `VADAnalyzer`). `context` is
+your `LLMContext`:
+
+```python
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from vocal_cues.integrations.pipecat import VocalCuesVADAnalyzer
+
+vad_analyzer = VocalCuesVADAnalyzer(
+    SileroVADAnalyzer(params=VADParams(confidence=0.5, start_secs=0.064)),
+)
+
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+    context,
+    user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer),
+)
+```
+
+### In a Pipeline
+
+`transport`, `stt`, `llm`, and `tts` are the services your agent already uses:
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+<Note>
+  Create a new `VocalCuesVADAnalyzer` (or `VocalCuesBargeInProcessor`) instance
+  per session so buffered streaming audio and hangover state do not carry over
+  between callers.
+</Note>
+
+A runnable local CPU example using a bundled WAV file (no API keys required) is
+in
+[`examples/pipecat_barge_in_example.py`](https://github.com/Lumonopolis/vocal-cues/blob/main/examples/pipecat_barge_in_example.py).
+
+## Limitations
+
+- **Added onset latency:** Aligning the streaming model's 40 ms lookahead and
+  hangover adds barge-in onset delay (see `BENCHMARKS.md` for measured onset
+  distributions). Breaths directly preceding speech can briefly delay the first
+  interruption; raising `cue_suppress_threshold` or removing `"breathing"` from
+  `suppress_classes` relaxes this.
+- **Close-mic focus:** Trained for close-mic voice-agent audio rather than
+  distant microphones with heavy music or crowd overlap.
+- **Training data license:** Code and weights are Apache-2.0. The training mix
+  includes VocalSound (CC-BY-SA-4.0) alongside CC0, CC-BY, and MIT corpora.
+
+## Compatibility
+
+Tested with `pipecat-ai==1.19.0`. Check the
+[source repository](https://github.com/Lumonopolis/vocal-cues) and
+[changelog](https://github.com/Lumonopolis/vocal-cues/blob/main/CHANGELOG.md)
+for the latest tested version.
