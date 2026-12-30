@@ -44540,7 +44540,7 @@ VAD services analyze audio input to detect when a user starts and stops speaking
 | [Krisp VIVA](/api-reference/server/services/vad/krisp-viva-vad-analyzer)       | [Install the Krisp SDK](/pipecat/features/krisp-viva) | Pipecat    |
 | [Silero](/api-reference/server/services/vad/silero-vad-analyzer)               | Built in                                              | Pipecat    |
 | [TEN VAD](/api-reference/server/services/vad/ten-vad)                          | `uv add pipecat-ten-vad`                              | Community  |
-| [Vocal Cues](/api-reference/server/services/vad/vocal-cues-vad-analyzer)      | `uv add vocal-cues`                                   | Community  |
+| [Vocal Cues](/api-reference/server/services/vad/vocal-cues-vad-analyzer)      | `uv add "vocal-cues>=0.1.1"`                          | Community  |
 
 ## Video
 
@@ -100693,7 +100693,7 @@ and CPU benchmarks are in the repository's
 This is a community-maintained package distributed separately from `pipecat-ai`:
 
 ```bash
-uv add vocal-cues
+uv add "vocal-cues>=0.1.1"
 ```
 
 ## Prerequisites
@@ -100704,7 +100704,8 @@ uv add vocal-cues
   file path to `streaming_onnx_path` to run offline without network access.
 - **Audio sample rate.** `vocal-cues` resamples internally to 16 kHz mono for
   cue classification, while the wrapped `base_vad` keeps its own sample-rate
-  requirements (for example, `8000` or `16000` Hz for `SileroVADAnalyzer`).
+  requirements (for example, `8000` or `16000` Hz for `SileroVADAnalyzer`). See
+  [Limitations](#limitations) for 8 kHz telephony threshold tuning.
 
 ## Configuration
 
@@ -100746,9 +100747,9 @@ Constructor parameters for `VocalCuesVADAnalyzer`:
   default="None"
 >
   Optional uniform scalar threshold applied to all classes in
-  `suppress_classes`. When `None`, uses validation-calibrated per-class
-  thresholds (`0.03` for `cough`, `sniff`, `breathing`; `0.06` for `sigh`,
-  `throat_clearing`, `sneeze`).
+  `suppress_classes`. When `None` (and `class_thresholds` is also `None`), uses
+  validation-calibrated per-class thresholds (`0.03` for `cough`, `sniff`,
+  `breathing`; `0.06` for `sigh`, `throat_clearing`, `sneeze`).
 </ParamField>
 
 <ParamField
@@ -100761,8 +100762,11 @@ Constructor parameters for `VocalCuesVADAnalyzer`:
 </ParamField>
 
 <ParamField path="history_frames" type="int" default="6">
-  Rolling window length in 20 ms frames used when `class_hangover_frames` is
-  `None`.
+  Fallback hangover window length in 20 ms frames. Applied to classes omitted
+  from a custom `class_hangover_frames` dict, or to all classes when
+  `cue_suppress_threshold` is set and `class_hangover_frames` is `None`. When
+  both `cue_suppress_threshold` and `class_hangover_frames` are `None`, the
+  built-in per-class hangover defaults still apply.
 </ParamField>
 
 <ParamField
@@ -100770,7 +100774,11 @@ Constructor parameters for `VocalCuesVADAnalyzer`:
   type="dict[str, float] | None"
   default="None"
 >
-  Optional per-class probability overrides keyed by class name.
+  Optional per-class probability overrides keyed by class name. Supplying a
+  custom dict switches any unlisted class in `suppress_classes` to the scalar
+  fallback (`cue_suppress_threshold`, default `0.06`), including `cough`,
+  `sniff`, and `breathing` (which default to `0.03` when `class_thresholds` is
+  `None`).
 </ParamField>
 
 <ParamField
@@ -100779,7 +100787,9 @@ Constructor parameters for `VocalCuesVADAnalyzer`:
   default='{"laughter": 6, "sigh": 2, "cough": 6, "throat_clearing": 6, "sneeze": 6, "sniff": 6, "breathing": 2}'
 >
   Per-class hangover lengths in 20 ms frames (120 ms on impulses, 40 ms on
-  sighs and breaths). Pass `None` to use `history_frames` uniformly.
+  sighs and breaths). Passing `None` still uses these per-class defaults unless
+  `cue_suppress_threshold` is also set, in which case every class falls back to
+  `history_frames`.
 </ParamField>
 
 <ParamField
@@ -100793,10 +100803,12 @@ Constructor parameters for `VocalCuesVADAnalyzer`:
 
 ### VocalCuesBargeInProcessor
 
-For pipelines where an upstream transport or processor already emits
-`UserStartedSpeakingFrame` / `VADUserStartedSpeakingFrame` alongside
-`InputAudioRawFrame`, `VocalCuesBargeInProcessor` filters those frames directly
-and re-emits a held turn-start frame if clean speech follows a suppressed cue.
+If your pipeline runs VAD in a standalone `VADProcessor` upstream of the turn
+aggregator, `VocalCuesBargeInProcessor` can sit between `VADProcessor` and the
+turn aggregator to drop `VADUserStartedSpeakingFrame` during suppressed cues
+and re-emit the held start frame once clean speech follows. It does not cancel
+`InterruptionFrame` already broadcast by `LLMUserAggregator`; when VAD runs
+inside `LLMUserAggregator`, use `VocalCuesVADAnalyzer` instead.
 
 Accepts `streaming_onnx_path`, `cue_suppress_threshold`, `suppress_classes`,
 `history_frames`, `class_thresholds`, and `class_hangover_frames` with the same
@@ -100804,7 +100816,7 @@ defaults as `VocalCuesVADAnalyzer`, plus:
 
 <ParamField path="recovery_chunks" type="int" default="4">
   Consecutive clean, voiced audio chunks required before re-emitting a held
-  turn-start frame after a suppressed cue.
+  `VADUserStartedSpeakingFrame` after a suppressed cue.
 </ParamField>
 
 <ParamField
@@ -100873,11 +100885,22 @@ in
 
 ## Limitations
 
+- **8 kHz telephony audio:** At default thresholds on reverberant 8 kHz audio,
+  the gate suppresses roughly 12–14% of speech turns (see `BENCHMARKS.md`). For
+  8 kHz telephony pipelines, raise the scalar threshold with
+  `cue_suppress_threshold=0.10` to `0.15`.
 - **Added onset latency:** Aligning the streaming model's 40 ms lookahead and
   hangover adds barge-in onset delay (see `BENCHMARKS.md` for measured onset
   distributions). Breaths directly preceding speech can briefly delay the first
   interruption; raising `cue_suppress_threshold` or removing `"breathing"` from
   `suppress_classes` relaxes this.
+- **End-of-turn interaction:** Because `VocalCuesVADAnalyzer` zeros VAD
+  confidence during suppressed frames, a non-speech cue mid-sentence counts as
+  silence toward `VADParams.stop_secs` and can end the user's turn early if
+  `stop_secs` is short.
+- **STT transcription interruptions:** Pipecat's default transcription-based
+  user-turn start strategy can still trigger an interruption if your STT
+  service transcribes a cough or sigh as text.
 - **Close-mic focus:** Trained for close-mic voice-agent audio rather than
   distant microphones with heavy music or crowd overlap.
 - **Training data license:** Code and weights are Apache-2.0. The training mix
