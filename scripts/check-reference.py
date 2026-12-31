@@ -72,7 +72,7 @@ Usage:
                                      [--page GLOB] [--only KIND,...]
                                      [--format text|github|summary]
 
-  --pipecat PATH  pipecat checkout (default: ../pipecat, per CLAUDE.md)
+  --pipecat PATH  pipecat checkout (default: ../pipecat, per AGENTS.md)
   --pages-from F  report only on the pages listed in F (CI passes a PR's pages)
   --ignore FILE   confirmed false positives (default:
                   scripts/check-reference-ignore.txt)
@@ -1630,7 +1630,7 @@ HISTORY_RE = re.compile(r"\b(?:remov|renam|replac|deprecat|formerly|previously|n
 
 CLIENT_LANG_RE = re.compile(r"\b(?:JavaScript|TypeScript|React|Swift|Kotlin|Android|iOS)\b")
 # Frontmatter keys whose value names the page's classes without backticks
-# (CLAUDE.md: a description names the classes the page documents).
+# (AGENTS.md: a description names the classes the page documents).
 FRONTMATTER_NAME_RE = re.compile(r"^(?:title|description):\s*(.*)$")
 NEGATED_RE = re.compile(r"\b(?:not|instead of|rather than)\s*$")
 

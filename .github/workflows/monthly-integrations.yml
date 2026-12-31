@@ -1,0 +1,104 @@
+name: Monthly Community Integration Check
+
+# Installs and imports every listed community integration next to the latest
+# Pipecat, then opens one report issue here. It never writes to anyone else's
+# repository: a maintainer acts on the report with the integration-followup
+# skill.
+#
+# The check job runs third-party code (inside containers), so it has a read-only
+# token and no secrets. The report job can write issues and runs none of it.
+#
+# A pull request that changes the check runs it too, and puts the report in the
+# run summary without opening an issue.
+
+on:
+  schedule:
+    - cron: "0 14 1 * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/check-integrations*"
+      - ".github/workflows/monthly-integrations.yml"
+
+permissions: {}
+
+concurrency:
+  group: monthly-integrations-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.repository == 'pipecat-ai/docs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout docs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install and import every integration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-integrations.py check --out "$RUNNER_TEMP/integrations"
+
+      - name: Keep the results
+        uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: ${{ runner.temp }}/integrations/results.json
+
+  report:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout docs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the results
+        uses: actions/download-artifact@v4
+        with:
+          name: results
+          path: ${{ runner.temp }}/integrations
+
+      - name: Write the report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/check-integrations.py report \
+            --results "$RUNNER_TEMP/integrations/results.json" \
+            --out "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update this month's issue
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Community integration report: $(date -u +'%B %Y')"
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open \
+            --search "in:title \"$title\"" --json number,title,author \
+            --jq "[.[] | select(.title == \"$title\" and .author.login == \"app/github-actions\")][0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue edit "$number" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/report.md"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/report.md"
+          fi

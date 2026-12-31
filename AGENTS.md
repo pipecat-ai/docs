@@ -3,7 +3,11 @@ noindex: true
 searchable: false
 ---
 
-# CLAUDE.md
+# AGENTS.md
+
+Instructions for coding agents working in this repository. Don't add a
+`CLAUDE.md`: Claude Code reads this file only when there isn't one. Skills live in `.claude/skills`, with a
+symlink to each in `.agents/skills` for agents that look there.
 
 ## Project overview
 
@@ -40,8 +44,21 @@ node scripts/check-imports.mjs [--pipecat PATH]
 # (also runs in CI). Maintainer guide: scripts/check-reference.md
 python3 scripts/check-reference.py [--pipecat PATH]
 
-# The reference checker's own tests (also run in CI when it changes)
+# Tests for the scripts in scripts/ (also run in CI when they change)
 python3 -m unittest discover -s scripts/tests
+
+# Collect what a community integration review needs. CI runs this and then an
+# agent with scripts/review-integration.md on every PR that adds a community
+# page (.github/workflows/review-integration.yml), and comments on the PR.
+# Add --check to fail on a missing hard requirement, as check-integration.yml does.
+python3 scripts/review-integration.py --pr NUMBER --out DIR
+
+# Check that every listed community integration still installs and imports
+# (needs Docker). CI runs this monthly and opens a report issue
+# (.github/workflows/monthly-integrations.yml); the integration-followup skill
+# in .claude/skills acts on it.
+python3 scripts/check-integrations.py check --out DIR [--only NAME]
+python3 scripts/check-integrations.py report --results DIR/results.json
 
 # Regenerate llms.txt (tiered index) and llms-full.txt (full content dump)
 # after adding, moving, retitling, or editing pages

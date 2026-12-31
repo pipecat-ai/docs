@@ -1,0 +1,207 @@
+name: Review Community Integration
+
+# Reviews a PR that adds a community integration page, and posts one
+# comment with a verdict and draft feedback. It never approves or merges.
+#
+# Community PRs come from forks, so this runs on pull_request_target to have the
+# API key. That makes these rules load-bearing:
+# - Only the base branch is checked out. The PR head is read through the API.
+# - Nothing from the PR or the integration's repository is executed.
+# - The agent can only read files in its own directory: no shell, no network.
+# - The job that reads untrusted content can't write to the repository or PR.
+
+on:
+  pull_request_target:
+    branches:
+      - main
+      - "next/**"
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+    paths:
+      - "api-reference/**/*.mdx"
+      - "pipecat/**/*.mdx"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to review"
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  # An edited description is worth a new review only when it gains a demo video
+  # link. Every other event goes straight through.
+  gate:
+    if: >-
+      github.repository == 'pipecat-ai/docs' && !github.event.pull_request.draft
+      && (github.event.action != 'edited' || github.event.changes.body != null)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Checkout docs
+        if: github.event.action == 'edited'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The descriptions are contributor text: environment variables only,
+      # never interpolated into the script.
+      - name: Look for a new demo video link
+        id: decide
+        env:
+          ACTION: ${{ github.event.action }}
+          OLD_BODY: ${{ github.event.changes.body.from }}
+          NEW_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$ACTION" = "edited" ]; then
+            python3 scripts/review-integration.py --new-video | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  review:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # On the job, not the workflow, so that only a run that will review can
+    # cancel a review in progress.
+    concurrency:
+      group: review-integration-${{ github.event.pull_request.number || inputs.pr_number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      count: ${{ steps.collect.outputs.count }}
+    steps:
+      # No ref: on pull_request_target this is the base branch, never the PR.
+      - name: Checkout docs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Collect the pages, sources and scripted checks
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: python3 scripts/review-integration.py --pr "$PR_NUMBER" --out _review
+
+      - name: Pick the pipecat revision
+        if: steps.collect.outputs.count != '0'
+        id: pipecat
+        uses: ./.github/actions/pipecat-ref
+
+      - name: Checkout pipecat
+        if: steps.collect.outputs.count != '0'
+        uses: actions/checkout@v4
+        with:
+          repository: pipecat-ai/pipecat
+          ref: ${{ steps.pipecat.outputs.ref }}
+          path: _review/pipecat
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node
+        if: steps.collect.outputs.count != '0'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install Claude Code
+        if: steps.collect.outputs.count != '0'
+        run: npm install -g @anthropic-ai/claude-code@2.1.358
+
+      # --restricted removes the tools that run code or fetch URLs and confines
+      # file reads to the working directory.
+      - name: Review
+        if: steps.collect.outputs.count != '0'
+        working-directory: _review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::The ANTHROPIC_API_KEY secret is not set."
+            exit 1
+          fi
+          claude -p "$(cat ../scripts/review-integration.md)" \
+            --restricted --strict-mcp-config --tools "Read,Glob,Grep" \
+            --model claude-sonnet-5-6 --max-budget-usd 3 \
+            --no-session-persistence > "$RUNNER_TEMP/reply.md"
+          sed -n '/^\*\*Verdict/,$p' "$RUNNER_TEMP/reply.md" > "$RUNNER_TEMP/review.md"
+          if [ ! -s "$RUNNER_TEMP/review.md" ]; then
+            echo "::error::The reply has no verdict."
+            cat "$RUNNER_TEMP/reply.md"
+            exit 1
+          fi
+          if grep -qF -e "$ANTHROPIC_API_KEY" -e "sk-ant-" "$RUNNER_TEMP/review.md"; then
+            echo "::error::The review contains a credential; not publishing it."
+            exit 1
+          fi
+          {
+            cat "$RUNNER_TEMP/review.md"
+            echo
+            echo "<details><summary>Scripted checks</summary>"
+            echo
+            # Without the lines that only point the agent at its own files.
+            sed -E -e '1d' -e '/^(## integration-|Page: |Source: )/d' facts.md
+            echo
+            echo "</details>"
+          } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the review
+        if: steps.collect.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-review
+          path: ${{ runner.temp }}/comment.md
+
+  comment:
+    needs: review
+    if: needs.review.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download the review
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-review
+
+      # One comment per PR, edited on later pushes. The text came from an agent
+      # that read untrusted input, so images and mentions are defused.
+      - name: Post the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          MARKER="<!-- integration-review -->"
+          {
+            echo "$MARKER"
+            echo "_Automated review by reading the code; nothing was run. A maintainer makes the call._"
+            echo
+            sed -E -e 's/!\[/[/g' -e 's/<(img|picture|source|video)/\&lt;\1/gI' \
+              -e 's/(^|[^[:alnum:]_.`])@([[:alnum:]])/\1@\xE2\x80\x8B\2/g' comment.md
+          } | head -c 60000 > body.md
+
+          ID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id" \
+            | head -n 1)
+          if [ -n "$ID" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$ID" -F body=@body.md --silent
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@body.md --silent
+          fi
