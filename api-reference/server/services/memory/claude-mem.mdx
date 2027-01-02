@@ -1,0 +1,229 @@
+---
+title: "Claude-Mem Memory"
+sidebarTitle: "Claude-Mem"
+description: "Add cross-session voice memory to Pipecat via an independent SQLite store (mode='local') or an optional Claude-Mem worker (mode='worker')."
+---
+
+import { CommunityMaintained } from "/snippets/community-maintained.mdx";
+
+<CommunityMaintained
+  maintainer="ajsai47"
+  maintainerUrl="https://github.com/ajsai47"
+  repo="https://github.com/ajsai47/pipecat-claude-mem"
+/>
+
+## Overview
+
+`pipecat-claude-mem` adds local-first, cross-session memory to Pipecat voice
+agents via a single `FrameProcessor`: `ClaudeMemMemoryService`. It runs after
+the user context aggregator and before the LLM service.
+
+- **`mode="local"` (default):** Independent of Claude-Mem—does not run or connect
+  to a Claude-Mem process. Uses `pipecat-claude-mem`'s own Python `sqlite3`
+  store with FTS5, revision-ordered decision recall, and optional
+  caller-provided embeddings (`embed_fn`).
+- **`mode="worker"` (optional):** Connects to a local
+  [Claude-Mem](https://github.com/thedotmack/claude-mem) HTTP worker
+  (`http://127.0.0.1:37777`) using Pipecat's bundled `aiohttp`.
+- **Voice-safe fail-open latency budget:** Recall runs under a strict
+  `recall_timeout_secs` (default `0.35s`) and fails open on timeout or backend
+  errors so voice turns are never stalled.
+- **Untrusted reference framing & opt-in capture:** Injects a bounded
+  `developer` (or `user`) context block only when recall returns non-empty
+  memories. Background turn capture is disabled by default
+  (`capture_turns=False`).
+
+<CardGroup cols={2}>
+  <Card
+    title="Source Repository"
+    icon="github"
+    href="https://github.com/ajsai47/pipecat-claude-mem"
+  >
+    Package source, foundational example, tests, changelog, and issues
+  </Card>
+  <Card
+    title="Claude-Mem"
+    icon="book"
+    href="https://github.com/thedotmack/claude-mem"
+  >
+    Upstream Claude-Mem worker repository (used when mode="worker")
+  </Card>
+</CardGroup>
+
+## Installation
+
+This is a community-maintained package distributed separately from `pipecat-ai`
+(`0.1.1` on PyPI):
+
+```bash
+uv add pipecat-claude-mem
+```
+
+Requires Python 3.11–3.14 and `pipecat-ai>=1.10.0`. Adds no extra runtime
+dependencies beyond `pipecat-ai`.
+
+## Prerequisites
+
+- **`mode="local"` (default):** No account, daemon, or API key required.
+- **`mode="worker"` (optional):** A running local Claude-Mem worker (defaults to
+  `http://127.0.0.1:37777`).
+
+## Configuration
+
+### `ClaudeMemMemoryService`
+
+Inserted **after** the user context aggregator and **before** the LLM service.
+
+<ParamField path="project" type="str" default='"default"'>
+  Non-empty project namespace isolating memories.
+</ParamField>
+
+<ParamField path="user_id" type="str | None" default="None">
+  Optional caller identifier for cross-session recall within a project in
+  `mode="local"`. In `mode="worker"`, sent only as a query parameter and save
+  metadata hint (see [Memory Isolation](#memory-isolation)).
+</ParamField>
+
+<ParamField path="session_id" type="str | None" default="None">
+  Optional session or call identifier. In `mode="local"`, isolates queries
+  automatically when `user_id` is omitted (or when `scope_to_session=True`). If
+  both `user_id` and `session_id` are omitted, all local callers in the same
+  `project` share memories. In `mode="worker"`, sent only as a query parameter
+  and save metadata hint.
+</ParamField>
+
+<ParamField path="mode" type='"local" | "worker"' default='"local"'>
+  Storage backend: zero-daemon SQLite (`"local"`) or local Claude-Mem HTTP
+  worker (`"worker"`).
+</ParamField>
+
+<ParamField path="db_path" type="str | Path | None" default="None">
+  SQLite path for `mode="local"`. Defaults to
+  `~/.claude-mem/pipecat-memory.sqlite3`.
+</ParamField>
+
+<ParamField path="worker_url" type="str" default='"http://127.0.0.1:37777"'>
+  Base URL of the local Claude-Mem worker when `mode="worker"`.
+</ParamField>
+
+<ParamField path="session" type="aiohttp.ClientSession | None" default="None">
+  Optional caller-managed HTTP session for `mode="worker"`. If omitted, the
+  service creates one in `setup()` and closes it in `cleanup()`.
+</ParamField>
+
+<ParamField
+  path="embed_fn"
+  type="Callable[[Sequence[str]], Sequence[Sequence[float]]] | None"
+  default="None"
+>
+  Optional batch embedding callback used during local hybrid retrieval
+  (`mode="local"`) for queries containing ASCII `[a-z0-9]+` tokens. When
+  omitted, local retrieval uses FTS5 and built-in English software-engineering
+  concept matching. Note: queries with no ASCII `[a-z0-9]+` tokens return `[]`
+  before `embed_fn` is called.
+</ParamField>
+
+<ParamField
+  path="params"
+  type="ClaudeMemMemoryService.InputParams | None"
+  default="None"
+>
+  Retrieval, latency, framing, and capture configuration.
+</ParamField>
+
+### `InputParams`
+
+| Parameter                         | Type    | Default | Description                                                                                            |
+| --------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------------------ |
+| `recall_limit`                    | `int`   | `3`     | Maximum number of memories injected per turn (`1`–`20`).                                               |
+| `recall_timeout_secs`             | `float` | `0.35`  | Per-turn latency budget in seconds; fails open on timeout or error.                                    |
+| `store_timeout_secs`              | `float` | `2.0`   | Timeout in seconds for background or explicit worker saves.                                            |
+| `max_context_chars`               | `int`   | `1500`  | Character cap on the injected untrusted memory context block (`100`–`16000`).                          |
+| `capture_turns`                   | `bool`  | `False` | Opt-in background capture of permitted user turns via `create_task()`.                                 |
+| `add_as_system_message`           | `bool`  | `True`  | Inject as a `developer` message (`True`) or `user` message (`False`).                                  |
+| `position`                        | `int`   | `1`     | Insertion index in LLM context messages (clamped to `[0, len(messages)]`).                             |
+| `system_prompt`                   | `str`   | *(untrusted-reference header)* | Framing header labeling recalled memories as untrusted historical reference data. |
+| `scope_to_session`                | `bool`  | `False` | Restrict local queries to `session_id` even when `user_id` is also supplied.                           |
+| `replace_previous_memory_message` | `bool`  | `True`  | Replace prior injected Claude-Mem context blocks on subsequent turns.                                  |
+| `two_step_prior`                  | `bool`  | `False` | Bypass the single-step decision shortcut in `mode="local"` to run full hybrid and prior-chain recall.  |
+
+## Usage
+
+```python
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat_claude_mem import ClaudeMemMemoryService
+
+memory = ClaudeMemMemoryService(
+    project="voice-assistant",
+    user_id="caller-42",
+    session_id="call-001",
+    mode="local",
+    params=ClaudeMemMemoryService.InputParams(
+        recall_limit=3,
+        recall_timeout_secs=0.35,
+        capture_turns=False,
+    ),
+)
+
+context = LLMContext()
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        memory,
+        llm,
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+Use `await memory.get_memories()` on client connection for personalized
+greetings and `await memory.add_memory(...)` to record explicit decisions or
+observations. A complete runnable example is available at
+`examples/rag-claude-mem.py` in the package repository.
+
+## Isolation & Limits
+
+### Memory Isolation
+
+- **Worker mode (`mode="worker"`):** Isolates by `project` only. `user_id` and
+  `session_id` are forwarded as HTTP query parameters and save metadata hints,
+  and returned results are not verified against them client-side. Unless your
+  worker filters on `user_id`/`session_id`, callers sharing a `project` can
+  receive each other's memories—use a distinct `project` per isolated tenant or
+  use `mode="local"` for caller-level scoping.
+- **Local mode (`mode="local"`):** Filters SQLite queries by `project` and
+  `user_id` (and by `session_id` when `user_id` is omitted or
+  `scope_to_session=True`). If both `user_id` and `session_id` are omitted, all
+  local callers in the same `project` share memories.
+
+### Local-Mode Parsing & Capture Limits
+
+- **Conservative turn capture:** When `capture_turns=True`, background turn
+  capture silently skips non-ASCII or non-printable text, text longer than `512`
+  characters, and text matching restricted terms or symbols (including words
+  such as `"address"`, `"account"`, `"don't"`, and `"never"`, as well as
+  credential/PII markers).
+- **ASCII `[a-z0-9]+` query tokenization (`embed_fn` limit):** In
+  `mode="local"`, `query_tokens` extracts only `[a-z0-9]+` tokens, and
+  `hybrid_recall` returns `[]` before `embed_fn` is called when a query has no
+  ASCII alphanumeric tokens. Consequently, queries written entirely in
+  non-Latin scripts (such as Chinese, Russian, or Hindi) return no local recall
+  results even when `embed_fn` is supplied.
+- **Domain focus:** Built-in decision parsing and zero-daemon synonym matching
+  (`embed_fn=None`) are English and software-engineering oriented. Storing
+  observations explicitly with `add_memory(...)` can help non-engineering
+  English domains when paired with `embed_fn` (subject to the ASCII query token
+  limit above).
+
+## Compatibility
+
+Published as `pipecat-claude-mem` `0.1.1` on PyPI and tested with Pipecat
+v1.19.0. See the repository's changelog for the latest tested version.
